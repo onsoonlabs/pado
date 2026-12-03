@@ -16,7 +16,7 @@ We are currently validating the core assumption: that the configuration of AI co
 
 One restore run now has a result. [Phase 1 — Configuration portability, macOS to Windows](docs/phase-1-configuration-portability.md) reports what transferred, what was deliberately left behind, and why the experiment turned toward uncommitted work. Cleanup remains untested.
 
-A separate local proof harness passed mirroring and restoration against a disposable repository. Its GitHub privacy and write checks were simulated; it did not push to a real GitHub remote. The prototype is under review in [PR #1](https://github.com/jiwonschol/pado/pull/1).
+A separate local proof harness passed mirroring and restoration against a disposable repository. Its GitHub privacy and write checks were simulated; it did not push to a real GitHub remote. The prototype is under review in [PR #1](https://github.com/onsoonlabs/pado/pull/1).
 
 ## What Pado does (planned MVP)
 
