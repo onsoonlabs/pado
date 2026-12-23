@@ -94,12 +94,15 @@ is_historical_github_pr_merge() {
     || return 1
   parents=$(git show -s --format='%P' "$object_id" 2>/dev/null) || return 1
   set -- $parents
-  [ "$#" -eq 2 ] || return 1
   subject=$(git show -s --format='%s' "$object_id" 2>/dev/null) || return 1
-  printf '%s\n' "$subject" \
-    | LC_ALL=C grep -qE '^Merge pull request #[1-9][0-9]* from [^[:space:]]+/[^[:space:]]+$' \
-    || return 1
-  git cat-file commit "$object_id" 2>/dev/null \
+  case "$#" in
+    1) pattern='^.+ \(#[1-9][0-9]*\)$' ;;
+    2) pattern='^Merge pull request #[1-9][0-9]* from [^[:space:]]+/[^[:space:]]+$' ;;
+    *) return 1 ;;
+  esac
+  printf '%s\n' "$subject" | LC_ALL=C grep -qE "$pattern" || return 1
+  # Only the commit header counts. The trusted boundary supplies provenance.
+  LC_ALL=C sed '/^$/q' "$OBJECT_FILE" \
     | LC_ALL=C grep -a -q '^gpgsig -----BEGIN PGP SIGNATURE-----$'
 }
 
@@ -190,7 +193,7 @@ while IFS= read -r object_id; do
   if [ "$object_type" = "commit" ] \
       && is_allowed_github_pr_merge_author "$object_id"; then
     EMAIL_FILE="$TMP_WORK/email-object"
-    if ! LC_ALL=C sed 's/^author .*$/author GitHub PR merge <noreply@github.com>/' \
+    if ! LC_ALL=C sed '1,/^$/s/^author .*$/author GitHub PR merge <noreply@github.com>/' \
         "$OBJECT_FILE" > "$EMAIL_FILE"; then
       fail_scan "$object_id" "$object_type"
       continue
@@ -200,7 +203,7 @@ while IFS= read -r object_id; do
   emails=$(LC_ALL=C grep -a -Eo "$EMAIL_PATTERN" "$EMAIL_FILE" 2>/dev/null || true)
   for email in $emails; do
     case "$email" in
-      git@github.com|*@users.noreply.github.com|noreply@github.com|noreply@anthropic.com) ;;
+      git@github.com|*@users.noreply.github.com|noreply@github.com|noreply@anthropic.com|noreply@openai.com) ;;
       *) fail_object "$object_id" "$object_type" "non-noreply-email" ;;
     esac
   done
