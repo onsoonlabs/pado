@@ -158,6 +158,38 @@ fi
 expect_block "untrusted signed merge-shaped public email blocked" \
   "$HISTORICAL_MERGE_REPO"
 
+# Reuse the synthetic GitHub metadata with one parent and a PR suffix.
+SQUASH_REPO=$(clone_fixture historical-squash)
+squash_commit() {
+  {
+    printf 'tree %s\n' "$(git -C "$SQUASH_REPO" rev-parse HEAD^{tree})"
+    printf 'parent %s\n' "$historical_base"
+    printf 'author public-account <%s> 1700000000 +0000\n' "$PUBLIC_AUTHOR_EMAIL"
+    printf 'committer GitHub <noreply@github.com> 1700000000 +0000\n'
+    if [ "$1" = signed ]; then
+      sed -n '/^gpgsig /,/^ -----END PGP SIGNATURE-----$/p' "$HISTORICAL_COMMIT_INPUT"
+    fi
+    printf '\n%s\n\n%s\n' "$2" "$3"
+  } | git -C "$SQUASH_REPO" hash-object -t commit -w --stdin
+}
+squash=$(squash_commit signed 'Update the guide (#42)' '')
+git -C "$SQUASH_REPO" update-ref refs/heads/main "$squash"
+PADO_GITHUB_TRUSTED_HISTORY_SHA="$squash" \
+  expect_pass "trusted GitHub squash author email accepted" "$SQUASH_REPO"
+PADO_GITHUB_TRUSTED_HISTORY_SHA="$historical_base" \
+  expect_block "squash outside trusted history blocked" "$SQUASH_REPO"
+for scenario in unsigned body-signature missing-number body-email; do
+  case "$scenario" in
+    unsigned) fake=$(squash_commit unsigned 'Update (#42)' '') ;;
+    body-signature) fake=$(squash_commit unsigned 'Update (#42)' 'gpgsig -----BEGIN PGP SIGNATURE-----') ;;
+    missing-number) fake=$(squash_commit signed 'Update' '') ;;
+    body-email) fake=$(squash_commit signed 'Update (#42)' "author $PUBLIC_AUTHOR_EMAIL") ;;
+  esac
+  git -C "$SQUASH_REPO" update-ref refs/heads/main "$fake"
+  PADO_GITHUB_TRUSTED_HISTORY_SHA="$fake" \
+    expect_block "squash $scenario blocked" "$SQUASH_REPO"
+done
+
 # A leading-dash filename must never become a grep option.
 OPTION_REPO=$(clone_fixture option-name)
 OPTION_NAME='--exclude=*'
