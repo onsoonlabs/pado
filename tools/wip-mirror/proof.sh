@@ -707,6 +707,9 @@ git -C "$APP_SRC" config pado.approvedRemote $'other\n'"$APP_URL" || exit 1
 check_approval 3 "partial multiline approval refused"
 git -C "$APP_SRC" config --add pado.approvedRemote "$APP_URL" || exit 1
 check_approval 0 "linked worktree uses exact repository approval"
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.worktree GIT_CONFIG_VALUE_0="$APP_SRC" \
+  check_approval 3 "injected worktree refused"
+GIT_CONFIG_PARAMETERS="'core.bare=false'" check_approval 3 "injected bare setting refused"
 
 # Fail after producing valid approval data.
 mkdir "$ROOT/approval-bin" || exit 1
@@ -1112,6 +1115,45 @@ if next_sha=$(PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$MULTI_SRC" origin) \
   ok "suffix-only match ignored when creating the second snapshot ref"
 else
   bad "per-destination snapshot ref matching failed"
+fi
+
+# A hook's repository must not replace the requested source or outbound repo.
+CALLER="$ROOT/caller"
+TARGET="$ROOT/target"
+DEST="$ROOT/target.git"
+init_committed_repo "$CALLER"
+printf 'caller\n' > "$CALLER/caller-only"
+init_committed_repo "$TARGET"
+git init -q --bare "$DEST"
+git -C "$TARGET" remote add origin "$DEST"
+printf 'target\n' > "$TARGET/tracked.txt"
+
+caller_state() {
+  git -C "$CALLER" rev-parse HEAD &&
+    git -C "$CALLER" show-ref &&
+    file_sha "$CALLER/.git/config" &&
+    file_sha "$CALLER/.git/index"
+}
+
+before_caller=$(caller_state) || exit 1
+if mirrored=$(GIT_DIR="$CALLER/.git" GIT_WORK_TREE="$CALLER" \
+    GIT_QUARANTINE_PATH="$CALLER/.git/objects" \
+    GIT_INDEX_FILE="$CALLER/.git/index" GIT_OBJECT_DIRECTORY="$CALLER/.git/objects" \
+    PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$TARGET" 2>/dev/null) \
+    && [ "$(git -C "$DEST" rev-parse --verify "$(snapshot_ref "$DEST")" 2>/dev/null)" = "$mirrored" ] \
+    && [ "$(git -C "$DEST" ls-tree -r --name-only "$mirrored")" = tracked.txt ] \
+    && [ "$(git -C "$DEST" show "$mirrored:tracked.txt")" = target ] \
+    && [ "$(caller_state)" = "$before_caller" ]; then
+  ok "inherited Git paths ignored and caller unchanged"
+else
+  bad "inherited Git paths changed mirror behavior"
+fi
+
+PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$ROOT/no-such-repository" origin >/dev/null 2>&1
+if [ "$?" = 1 ]; then
+  ok "missing repository keeps exit code 1"
+else
+  bad "missing repository exit code changed"
 fi
 
 # 26. Log is private even when the caller supplies its path.

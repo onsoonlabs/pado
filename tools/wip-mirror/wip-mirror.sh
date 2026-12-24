@@ -27,6 +27,22 @@ fi
 log() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" >> "$LOG"; }
 stop() { log "PRECONDITION FAIL-CLOSED: $1"; exit 3; }
 
+# Clear repository overrides before Git runs. Keep transport and auth settings.
+unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_INDEX_FILE \
+  GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH GIT_NAMESPACE \
+  GIT_GRAFT_FILE GIT_SHALLOW_FILE GIT_REPLACE_REF_BASE GIT_NO_REPLACE_OBJECTS \
+  GIT_PREFIX GIT_CONFIG GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM
+
+# Injected settings can also redirect the repository. File-based settings are
+# the repository's own business, and a missing path is reported below.
+layout=$(git -C "$REPO_INPUT" config --show-scope --name-only --get-regexp \
+  '^core\.(worktree|bare)$' 2>/dev/null)
+while IFS= read -r setting; do
+  case "$setting" in
+    command[[:space:]]*) stop "injected Git settings override the repository layout" ;;
+  esac
+done <<< "$layout"
+
 REPO=$(git -C "$REPO_INPUT" rev-parse --show-toplevel 2>/dev/null) || {
   log "ERROR: repository not found"
   exit 1
