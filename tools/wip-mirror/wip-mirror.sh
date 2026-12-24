@@ -13,12 +13,19 @@ umask 077
 exec 4>&2 5>&1 >/dev/null 2>&1
 log_ready=0
 SECRET_PATTERN="(^|[^A-Za-z0-9_])(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{10,}|xox[baprs]-)|PRIVATE"" KEY|(api[_-]?key|secret|token|password)[[:space:]]*[:=][[:space:]]*['\"]?[^[:space:]'\"]{12,}"
+# Paths stay out of diagnostics if they carry a key anywhere, an address or a URL.
+PRIVATE_NAME_PATTERN="$SECRET_PATTERN|AK""IA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{10,}|xox[baprs]-|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|://|@.*:"
 log() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" 2>/dev/null >> "$LOG"; }
 sensitive_path() {
   case "$1" in
     .env|.env.*|*/.env|*/.env.*|*.pem|*.key|id_rsa|*/id_rsa|id_ed25519|*/id_ed25519) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+private_name() {
+  local LC_ALL=C
+  [[ "$1" =~ $PRIVATE_NAME_PATTERN ]]
 }
 
 finish() {
@@ -32,7 +39,8 @@ finish() {
   message="$label: $2. $3"
   [ "$log_ready" = 0 ] || log "$message"
   if [ -n "${4:-}" ] && ! sensitive_path "$4"; then
-    printf '%s\n' "$4" | LC_ALL=C grep -aEq "$SECRET_PATTERN|AK""IA[0-9A-Z]{16}|://|@.*:"
+    # Status 2 means the check itself failed. Only a clean miss shows the path.
+    private_name "$4"
     [ "$?" != 1 ] || message="$message File: $(printf '%q' "$4")"
   fi
   printf '%s\n' "$message" >&4
@@ -506,7 +514,10 @@ while IFS= read -r object_id; do
   snapshot_git cat-file blob "$object_id" > "$BLOB_FILE" \
     || finish 1 "could not read snapshot blob" "Check Git objects and temporary storage."
 
-  LC_ALL=C grep -a -qE "$SECRET_PATTERN" "$BLOB_FILE"
+  # Without its NUL bytes, UTF-16 or UTF-32 text matches the same patterns.
+  LC_ALL=C tr -d '\000' < "$BLOB_FILE" > "$TMP_WORK/text" \
+    || finish 1 "secret scanner failed" "Check temporary storage and file access."
+  LC_ALL=C grep -a -qE "$SECRET_PATTERN" "$BLOB_FILE" "$TMP_WORK/text"
   grep_rc=$?
   case "$grep_rc" in
     0) block_snapshot content-pattern ;;
@@ -515,10 +526,10 @@ while IFS= read -r object_id; do
   esac
 
   # Mark byte zero so a header after an initial LF cannot match.
-  if ! { printf ':' && LC_ALL=C head -c "$((${#LFS_POINTER_HEADER} + 1))" "$BLOB_FILE"; } > "$TMP_WORK/first-line"; then
+  if ! { printf ':' && LC_ALL=C head -c "$((${#LFS_POINTER_HEADER} + 2))" "$BLOB_FILE"; } > "$TMP_WORK/first-line"; then
     finish 1 "LFS header read failed" "Check temporary storage and file access."
   fi
-  LC_ALL=C grep -aFx ":$LFS_POINTER_HEADER" "$TMP_WORK/first-line" > /dev/null
+  LC_ALL=C grep -aFx -e ":$LFS_POINTER_HEADER" -e ":$LFS_POINTER_HEADER"$'\r' "$TMP_WORK/first-line" > /dev/null
   case "$?" in
     0) block_snapshot git-lfs-pointer ;;
     1) ;;

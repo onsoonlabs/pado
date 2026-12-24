@@ -38,7 +38,13 @@ The script stops before sending a snapshot unless all of these checks pass:
    history are never parents of the uploaded snapshot.
 
 The pattern-based secret gate is a secondary defense and cannot recognize every
-secret. Explicit destination approval remains required. Logs omit destination
+secret. Each file is scanned as stored and again without its NUL bytes, which
+covers the usual patterns in UTF-16 and UTF-32 text. That pass can miss a key
+that directly follows a non-Latin character. Compressed, encrypted or
+otherwise encoded data is not decoded. Files with text, line ending, ident or
+encoding attributes are read a second time by path. Keep the worktree still
+while the mirror runs: if a parent directory is replaced with a symlink in
+between, the snapshot can contain the file the link leads to. Explicit destination approval remains required. Logs omit destination
 URLs, filenames, and secret values and are written with owner-only permissions.
 
 The mirror builds and scans the snapshot in a temporary object directory.
@@ -72,8 +78,8 @@ printf 'detached-%.12s-%.12s\n' "$head" "$id"
 
 Moving the worktree to a different absolute Git directory creates a new
 ref. A linked worktree can keep its Git directory when only the checkout
-moves. Older `detached-<12-digit-HEAD>` refs stay in place and can be
-restored using the same steps below.
+moves. Older `detached-<12-digit-HEAD>` refs stay in place. See
+[Older backups](#older-backups) for restoring them.
 
 ## Use
 
@@ -115,7 +121,7 @@ stdout. All failures leave stdout empty. A warning or failure sends one
 line to stderr and, once the log is safe to open, to the log.
 Only stderr can include a shell-quoted relative path for a blocked filter
 or a file whose original bytes could not be read. The mirror omits this
-hint for sensitive names and credential patterns.
+hint for sensitive names, credential patterns, email addresses and URLs.
 
 | Exit | Reason | Next step |
 | --- | --- | --- |
@@ -200,6 +206,23 @@ For included regular files, the snapshot preserves working file bytes and
 Git's executable bit. Symlinks store the link target. Restore on a filesystem
 that supports those features. Git does not preserve other permission bits,
 mtimes, extended attributes, ACLs or untracked ignored files.
+
+### Older backups
+
+Earlier versions of the mirror let Git convert files before storing them, so
+their snapshots can hold LF or UTF-8 where the original had CRLF or UTF-16.
+The ref does not show which version made it. If files come back with the
+wrong line endings or encoding, fetch the same ref into another new
+repository and let Git convert them back. Keep external filters off:
+
+```sh
+printf '%s\n' '* -filter' > .git/info/attributes
+git checkout --detach FETCH_HEAD
+```
+
+This follows the snapshot's `.gitattributes` and your own `core.autocrlf`.
+Bytes that the earlier conversion dropped, such as mixed line endings,
+cannot be recovered.
 
 ## Offline proof
 
