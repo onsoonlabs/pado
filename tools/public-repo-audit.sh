@@ -200,7 +200,12 @@ while IFS= read -r object_id; do
     fi
   fi
 
-  emails=$(LC_ALL=C grep -a -Eo "$EMAIL_PATTERN" "$EMAIL_FILE" 2>/dev/null || true)
+  emails=$(LC_ALL=C grep -a -Eo "$EMAIL_PATTERN" "$EMAIL_FILE")
+  grep_rc=$?
+  case "$grep_rc" in
+    0|1) ;;
+    *) fail_scan "$object_id" "$object_type" ;;
+  esac
   for email in $emails; do
     case "$email" in
       git@github.com|*@users.noreply.github.com|noreply@github.com|noreply@anthropic.com|noreply@openai.com) ;;
