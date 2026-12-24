@@ -109,6 +109,82 @@ restore_ref() (
     git -c core.autocrlf=false checkout -q --detach FETCH_HEAD
 )
 
+# Count blob reads and observe the binary prefix before cleanup.
+SCAN_SRC="$ROOT/scan-src"
+SCAN_BIN="$WORK/scan-bin"
+git init -q "$SCAN_SRC" && mkdir "$SCAN_BIN" || exit 1
+cat > "$SCAN_BIN/git" <<'STUB'
+#!/bin/bash
+case " $* " in
+  *" cat-file blob "*) echo call >> "$SCAN_CALLS" ;;
+  *" ls-tree "*) if [ "$SCAN_CASE" = list ]; then mkdir "${GIT_INDEX_FILE%/*}/blob-ids"; fi ;;
+esac
+exec "$SCAN_GIT" "$@"
+STUB
+cat > "$SCAN_BIN/grep" <<'STUB'
+#!/bin/bash
+case "${!#}" in */first-line) wc -c < "${!#}" >> "$SCAN_SIZES" ;; esac
+exec /usr/bin/grep "$@"
+STUB
+cat > "$SCAN_BIN/awk" <<'STUB'
+#!/bin/bash
+/usr/bin/awk "$@" || exit 1
+[ "$SCAN_CASE" != dedup ]
+STUB
+chmod +x "$SCAN_BIN"/* || exit 1
+
+scan_case() {
+  local dest="$ROOT/scan-$1.git" rc
+  git init -q --bare "$dest" && git -C "$SCAN_SRC" config remote.origin.url "$dest" || exit 1
+  : > "$WORK/calls"
+  : > "$WORK/sizes"
+  SCAN_GIT=$(command -v git) SCAN_CALLS="$WORK/calls" SCAN_SIZES="$WORK/sizes" SCAN_CASE="$1" \
+    PATH="$SCAN_BIN:$PATH" PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$SCAN_SRC" origin > "$OUT" 2> "$ERR"
+  rc=$?
+  if [ "$rc" = "$2" ] && { [ "$2" = 0 ] || { one_reason "$3" &&
+      refs=$(git -C "$dest" for-each-ref) && [ -z "$refs" ]; }; }; then
+    ok "snapshot scan $1"
+  else
+    bad "snapshot scan $1 (exit $rc)"
+  fi
+}
+
+for ((i=0; i<500; i++)); do : > "$SCAN_SRC/copy-$i" || exit 1; done
+scan_case repeated 0
+if [ "$(wc -l < "$WORK/calls")" -eq 1 ]; then
+  ok "500 identical files read once"
+else
+  bad "unexpected blob read count"
+fi
+rm "$SCAN_SRC"/copy-*
+: > "$SCAN_SRC/plain"
+scan_case list 1 ERROR
+scan_case dedup 1 ERROR
+: > "$SCAN_SRC/z.key"
+scan_case duplicate-name 4 sensitive-filename
+rm "$SCAN_SRC/z.key"
+printf '%s' "PRIVATE"" KEY" > "$SCAN_SRC/copy-0"
+cp "$SCAN_SRC/copy-0" "$SCAN_SRC/copy-1"
+scan_case duplicate-secret 4 content-pattern
+rm "$SCAN_SRC"/copy-* "$SCAN_SRC/plain"
+
+header='version https://git-lfs.github.com/spec/v1'
+printf '%s' "$header" > "$SCAN_SRC/data"
+scan_case eof 4 git-lfs-pointer
+printf '%s\n' "$header" > "$SCAN_SRC/data"
+scan_case lf 4 git-lfs-pointer
+printf '%sx' "$header" > "$SCAN_SRC/data"
+printf '%s\r\n' "$header" > "$SCAN_SRC/crlf"
+printf '%s\0' "$header" > "$SCAN_SRC/binary"
+printf '\n%s\n' "$header" > "$SCAN_SRC/second"
+dd if=/dev/zero bs=1048576 count=8 > "$SCAN_SRC/large" 2>/dev/null || exit 1
+scan_case nonpointers 0
+if awk '($1 > 64) {exit 1} END {if (NR != 5) exit 1}' "$WORK/sizes"; then
+  ok "bounded LFS reads including 8 MiB without newline"
+else
+  bad "unexpected LFS prefix sizes"
+fi
+
 # Detached worktrees share a commit and a remote, but retain separate snapshots.
 detached_proof() (
   src="$ROOT/branches"
