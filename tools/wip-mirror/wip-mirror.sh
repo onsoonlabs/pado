@@ -478,7 +478,9 @@ if ! TREE=$(snapshot_git write-tree); then
   finish 1 "could not build snapshot tree" "Check file access and nested repository HEADs."
 fi
 
-BLOCKED_REASON=""
+block_snapshot() {
+  finish 4 "snapshot blocked; reason=$1 (path and value not recorded)" "Review and exclude blocked data before retrying."
+}
 LFS_POINTER_HEADER="version https://git-lfs.github.com/spec/v1"
 BLOB_FILE="$TMP_WORK/blob"
 if ! snapshot_git ls-tree -r -z "$TREE" > "$TREE_ENTRIES"; then
@@ -492,41 +494,37 @@ while IFS= read -r -d '' entry; do
     nested_count=$((nested_count + 1))
     continue
   fi
-  object_type=$2
-  object_id=$3
-  [ "$object_type" = "blob" ] || continue
+  [ "$2" = "blob" ] || continue
 
-  if sensitive_path "$path"; then
-    BLOCKED_REASON="sensitive-filename"
-    break
-  fi
+  sensitive_path "$path" && block_snapshot sensitive-filename
+  printf '%s\n' "$3" || storage_error "could not list snapshot blobs"
+done < "$TREE_ENTRIES" > "$TMP_WORK/blob-ids" || storage_error "could not list snapshot blobs"
 
+LC_ALL=C awk '!seen[$0]++' "$TMP_WORK/blob-ids" > "$TMP_WORK/unique-blobs" \
+  || storage_error "could not deduplicate snapshot blobs"
+while IFS= read -r object_id; do
   snapshot_git cat-file blob "$object_id" > "$BLOB_FILE" \
     || finish 1 "could not read snapshot blob" "Check Git objects and temporary storage."
 
   LC_ALL=C grep -a -qE "$SECRET_PATTERN" "$BLOB_FILE"
   grep_rc=$?
   case "$grep_rc" in
-    0) BLOCKED_REASON="content-pattern"; break ;;
+    0) block_snapshot content-pattern ;;
     1) ;;
     *) finish 1 "secret scanner failed" "Check grep and temporary storage." ;;
   esac
 
-  # Keep the first line binary-safe and check both commands independently.
-  if ! LC_ALL=C head -n 1 "$BLOB_FILE" > "$TMP_WORK/first-line"; then
+  # Mark byte zero so a header after an initial LF cannot match.
+  if ! { printf ':' && LC_ALL=C head -c "$((${#LFS_POINTER_HEADER} + 1))" "$BLOB_FILE"; } > "$TMP_WORK/first-line"; then
     finish 1 "LFS header read failed" "Check temporary storage and file access."
   fi
-  LC_ALL=C grep -aFx "$LFS_POINTER_HEADER" "$TMP_WORK/first-line" > /dev/null
+  LC_ALL=C grep -aFx ":$LFS_POINTER_HEADER" "$TMP_WORK/first-line" > /dev/null
   case "$?" in
-    0) BLOCKED_REASON="git-lfs-pointer"; break ;;
+    0) block_snapshot git-lfs-pointer ;;
     1) ;;
     *) finish 1 "LFS header search failed" "Check grep and temporary storage." ;;
   esac
-done < "$TREE_ENTRIES"
-
-if [ -n "$BLOCKED_REASON" ]; then
-  finish 4 "snapshot blocked; reason=$BLOCKED_REASON (path and value not recorded)" "Review and exclude blocked data before retrying."
-fi
+done < "$TMP_WORK/unique-blobs" || storage_error "could not open snapshot blob list"
 
 synthetic_commit() {
   commit_tree="$1"
