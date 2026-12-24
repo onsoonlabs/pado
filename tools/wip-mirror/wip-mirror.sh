@@ -12,7 +12,15 @@ umask 077
 # Only explicit diagnostics and the snapshot SHA may reach the caller.
 exec 4>&2 5>&1 >/dev/null 2>&1
 log_ready=0
+SECRET_PATTERN="(^|[^A-Za-z0-9_])(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{10,}|xox[baprs]-)|PRIVATE"" KEY|(api[_-]?key|secret|token|password)[[:space:]]*[:=][[:space:]]*['\"]?[^[:space:]'\"]{12,}"
 log() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" 2>/dev/null >> "$LOG"; }
+sensitive_path() {
+  case "$1" in
+    .env|.env.*|*/.env|*/.env.*|*.pem|*.key|id_rsa|*/id_rsa|id_ed25519|*/id_ed25519) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 finish() {
   local label message
   case "$1" in
@@ -23,6 +31,10 @@ finish() {
   esac
   message="$label: $2. $3"
   [ "$log_ready" = 0 ] || log "$message"
+  if [ -n "${4:-}" ] && ! sensitive_path "$4"; then
+    printf '%s\n' "$4" | LC_ALL=C grep -aEq "$SECRET_PATTERN|AK""IA[0-9A-Z]{16}|://|@.*:"
+    [ "$?" != 1 ] || message="$message File: $(printf '%q' "$4")"
+  fi
   printf '%s\n' "$message" >&4
   exit "$1"
 }
@@ -37,7 +49,9 @@ REMOTE="${2:-origin}"
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_INDEX_FILE \
   GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH GIT_NAMESPACE \
   GIT_GRAFT_FILE GIT_SHALLOW_FILE GIT_REPLACE_REF_BASE GIT_NO_REPLACE_OBJECTS \
-  GIT_PREFIX GIT_CONFIG GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM
+  GIT_PREFIX GIT_CONFIG GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_ATTR_SOURCE
+# Pushes send original objects, so the secret gate must not read replacements.
+export GIT_NO_REPLACE_OBJECTS=1
 
 # Ignore injected layout overrides during discovery, then log the refusal.
 layout=$(git -C "$REPO_INPUT" config --show-scope --name-only --get-regexp \
@@ -224,6 +238,25 @@ printf '%s\n' "$COMMON_GIT/objects" 2>/dev/null > "$TMP_WORK/objects/info/altern
 
 # Keep shared indexes, filesystem monitors and hooks out of snapshot I/O.
 SOURCE_CONFIG="'core.splitIndex=false' 'core.fsmonitor=false' 'core.hooksPath=/dev/null'"
+SOURCE_CONFIG="$SOURCE_CONFIG 'core.autocrlf=false' 'core.safecrlf=false'"
+
+# Override even drivers hidden by check-attr or selected after the check.
+driver_error() { finish 1 "could not inspect Git filters" "Check Git configuration and temporary storage."; }
+git -C "$REPO" config --null --name-only --get-regexp '^filter\..*\.(clean|smudge|process|required)$' > "$TMP_WORK/drivers"
+case $? in
+  0) ;;
+  1) [ ! -s "$TMP_WORK/drivers" ] || driver_error ;;
+  *) driver_error ;;
+esac
+escape_quote="'\\''"
+while IFS= read -r -d '' key; do
+  # Quote the key separately so '=' in the subsection stays in the key.
+  driver=${key%.*}
+  driver=${driver//\'/"$escape_quote"}
+  SOURCE_CONFIG="$SOURCE_CONFIG '$driver.clean'='' '$driver.smudge'='' '$driver.process'='' '$driver.required'='false'"
+done < "$TMP_WORK/drivers" || driver_error
+[ -z "$key" ] || driver_error
+
 source_git() {
   GIT_CONFIG_PARAMETERS="${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }$SOURCE_CONFIG" \
   GIT_OPTIONAL_LOCKS=0 GIT_OBJECT_DIRECTORY="$TMP_WORK/objects" \
@@ -231,23 +264,39 @@ source_git() {
 }
 
 read_source_head() {
-  current_head=$(source_git rev-parse --verify HEAD) || current_head="unborn"
-  current_branch=$(source_git symbolic-ref --quiet --short HEAD) || current_branch=""
+  local ref
+  ref=$(source_git symbolic-ref --quiet HEAD)
+  case $? in
+    0) [[ "$ref" = refs/heads/* ]] || return 1
+       current_branch=${ref#refs/heads/} ;;
+    1) current_branch="" ;;
+    *) return 1 ;;
+  esac
+  current_head=$(source_git rev-parse --verify -q HEAD)
+  case $? in
+    0) [ -n "$current_head" ]; return ;;
+    1) [ -n "$current_branch" ] && source_git check-ref-format "$ref" || return 1 ;;
+    *) return 1 ;;
+  esac
+  # Only status 2 means the branch ref is absent.
+  source_git show-ref --exists "$ref"
+  [ "$?" = 2 ] || return 1
+  current_head=unborn
 }
 
 HOST=$(hostname -s 2>/dev/null || printf 'host')
 HOST=$(printf '%s' "$HOST" | tr -c 'A-Za-z0-9._-' '-')
 [ -n "$HOST" ] || HOST="host"
 
-read_source_head
+read_source_head || finish 1 "source HEAD lookup failed" "Check the source branch and Git refs."
 HEAD_SHA=$current_head
 BRANCH=$current_branch
 if [ -n "$BRANCH" ]; then
   branch=$BRANCH
-elif [ "$HEAD_SHA" = unborn ]; then
-  branch="unborn"
 else
-  branch="detached-${HEAD_SHA:0:12}"
+  worktree_id=$(printf %s "$SOURCE_GIT" | source_git hash-object --stdin) && [ "${#worktree_id}" -ge 12 ] \
+    || finish 1 "could not identify detached worktree" "Check Git and retry."
+  branch="detached-${HEAD_SHA:0:12}-${worktree_id:0:12}"
 fi
 WIP_REF="refs/pado-wip/$HOST/$branch"
 git check-ref-format "$WIP_REF" >/dev/null 2>&1 \
@@ -335,28 +384,40 @@ filter_error() {
 }
 
 FILTER_RESULTS="$TMP_WORK/filter-results"
-snapshot_git check-attr --stdin -z filter < "$FILTER_PATHS" > "$FILTER_RESULTS" || filter_error
+attributes=(filter text eol crlf ident working-tree-encoding)
+snapshot_git check-attr --stdin -z "${attributes[@]}" < "$FILTER_PATHS" > "$FILTER_RESULTS" || filter_error
 
 # Validate the entire response before reporting a blocked filter.
-filter_blocked=0
+blocked_path=""
 nested_count=0
 add_args=(add -A --)
 {
   while IFS= read -r -d '' path; do
-    IFS= read -r -d '' filter_path <&3 || filter_error
-    IFS= read -r -d '' attribute <&3 || filter_error
-    IFS= read -r -d '' filter_value <&3 || filter_error
-    [ "$filter_path" = "$path" ] && [ "$attribute" = filter ] || filter_error
+    raw=0
+    for expected in "${attributes[@]}"; do
+      IFS= read -r -d '' filter_path <&3 || filter_error
+      IFS= read -r -d '' attribute <&3 || filter_error
+      IFS= read -r -d '' value <&3 || filter_error
+      [ "$filter_path" = "$path" ] && [ "$attribute" = "$expected" ] || filter_error
+      case "$value" in
+        ""|unspecified|unset) ;;
+        *)
+          if [ "$attribute" = filter ]; then
+            [ -n "$blocked_path" ] || blocked_path=$path
+          else
+            raw=1
+          fi ;;
+      esac
+    done
+    if [ "$raw" = 1 ] && [ -f "$REPO/$path" ] && [ ! -L "$REPO/$path" ]; then
+      printf '%s\0' "$path" >> "$TMP_WORK/raw" || filter_error
+    fi
     # Untracked repositories end in /. Git cannot stage an unborn HEAD.
     if [[ "$path" = */ ]] && ! git -C "$REPO/$path" rev-parse --verify -q HEAD >/dev/null \
         && git -C "$REPO/$path" symbolic-ref -q HEAD >/dev/null; then
       add_args+=(":(top,exclude,literal)${path%/}")
       nested_count=$((nested_count + 1))
     fi
-    case "$filter_value" in
-      ""|unspecified|unset) ;;
-      *) filter_blocked=1 ;;
-    esac
   done
   # A failed read can still leave an unterminated field.
   [ -z "$path" ] || filter_error
@@ -364,18 +425,60 @@ add_args=(add -A --)
     filter_error
   fi
 } < "$FILTER_PATHS" 3< "$FILTER_RESULTS" || filter_error
-if [ "$filter_blocked" = 1 ]; then
-  finish 4 "snapshot blocked; reason=external-filter (path and value not recorded)" "Review Git filters before retrying."
+if [ -n "$blocked_path" ]; then
+  finish 4 "snapshot blocked; reason=external-filter (path and value not recorded)" "Review Git filters before retrying." "$blocked_path"
 fi
 
-# Build the exact tree first. The secret gate scans these immutable blobs, so a
-# concurrent edit can only wait for the next mirror; it cannot enter unscanned.
-if ! snapshot_git "${add_args[@]}" || ! TREE=$(snapshot_git write-tree); then
+raw_error() {
+  finish 1 "could not capture original file bytes" "Check file access and temporary storage, then retry with a stable worktree." "${1:-}"
+}
+
+check_raw_file() {
+  [ -f "$REPO/$1" ] && [ ! -L "$REPO/$1" ] && [ -r "$REPO/$1" ] || raw_error "$1"
+}
+
+# Match the index order and keep the modes chosen by Git.
+replace_converted_blobs() {
+  local LC_ALL=C path entry quoted oid
+  LC_ALL=C sort -zu "$TMP_WORK/raw" > "$TMP_WORK/paths" &&
+    snapshot_git ls-files -s -z > "$TMP_WORK/staged" || raw_error
+  while IFS= read -r -d '' path; do
+    while :; do
+      IFS= read -r -d '' entry <&3 || raw_error "$path"
+      [ "${entry#*$'\t'}" != "$path" ] || break
+    done
+    case "$entry" in 100644\ *|100755\ *) ;; *) raw_error "$path" ;; esac
+    check_raw_file "$path"
+    printf '%s %s\0' "${entry%% *}" "$path" >> "$TMP_WORK/modes" || raw_error
+    # --stdin-paths accepts one C-quoted pathname per line.
+    quoted=${path//\\/\\\\}
+    quoted=${quoted//\"/\\\"}
+    printf '"%s"\n' "${quoted//$'\n'/\\n}" || raw_error
+  done < "$TMP_WORK/paths" 3< "$TMP_WORK/staged" > "$TMP_WORK/quoted" || raw_error
+  snapshot_git hash-object -w --no-filters --stdin-paths < "$TMP_WORK/quoted" > "$TMP_WORK/oids"
+  local status=$?
+  while IFS= read -r -d '' entry; do
+    IFS= read -r oid <&3 || raw_error "${entry#* }"
+    printf '%s %s\t%s\0' "${entry%% *}" "$oid" "${entry#* }" || raw_error
+  done < "$TMP_WORK/modes" 3< "$TMP_WORK/oids" > "$TMP_WORK/updates" || raw_error
+  [ "$status" = 0 ] && snapshot_git update-index -z --index-info < "$TMP_WORK/updates" || raw_error
+}
+
+# A partially edited encoded file can fail conversion before we replace its blob.
+EMPTY_TREE=$(snapshot_git mktree </dev/null) || storage_error "could not build probe tree"
+if ! GIT_ATTR_SOURCE="$EMPTY_TREE" snapshot_git "${add_args[@]}"; then
+  if [ -s "$TMP_WORK/raw" ]; then
+    while IFS= read -r -d '' path; do check_raw_file "$path"; done < "$TMP_WORK/raw"
+  fi
+  finish 1 "could not build snapshot tree" "Check file access and nested repository HEADs."
+fi
+[ ! -s "$TMP_WORK/raw" ] || replace_converted_blobs
+# Scan only the final immutable tree.
+if ! TREE=$(snapshot_git write-tree); then
   finish 1 "could not build snapshot tree" "Check file access and nested repository HEADs."
 fi
 
 BLOCKED_REASON=""
-SECRET_PATTERN="(^|[^A-Za-z0-9_])(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{10,}|xox[baprs]-)|PRIVATE"" KEY|(api[_-]?key|secret|token|password)[[:space:]]*[:=][[:space:]]*['\"]?[^[:space:]'\"]{12,}"
 LFS_POINTER_HEADER="version https://git-lfs.github.com/spec/v1"
 BLOB_FILE="$TMP_WORK/blob"
 if ! snapshot_git ls-tree -r -z "$TREE" > "$TREE_ENTRIES"; then
@@ -393,12 +496,10 @@ while IFS= read -r -d '' entry; do
   object_id=$3
   [ "$object_type" = "blob" ] || continue
 
-  case "$path" in
-    .env|.env.*|*/.env|*/.env.*|*.pem|*.key|id_rsa|*/id_rsa|id_ed25519|*/id_ed25519)
-      BLOCKED_REASON="sensitive-filename"
-      break
-      ;;
-  esac
+  if sensitive_path "$path"; then
+    BLOCKED_REASON="sensitive-filename"
+    break
+  fi
 
   snapshot_git cat-file blob "$object_id" > "$BLOB_FILE" \
     || finish 1 "could not read snapshot blob" "Check Git objects and temporary storage."
@@ -438,7 +539,6 @@ synthetic_commit() {
 }
 
 # Probe with a harmless root commit. Never upload local HEAD or its history.
-EMPTY_TREE=$(snapshot_git mktree </dev/null) || storage_error "could not build probe tree"
 PROBE_COMMIT=$(synthetic_commit "$EMPTY_TREE" "pado-wip write probe") || storage_error "could not create probe commit"
 PROBE="refs/pado-wip/_probe/$HOST/$$-$(date +%s)-${RANDOM:-0}"
 
@@ -496,7 +596,7 @@ push_error() {
 }
 
 for i in "${!PUSH_URLS[@]}"; do
-  read_source_head
+  read_source_head || push_error "source HEAD lookup failed" "Check the source branch and Git refs."
   if [ "$current_head" != "$HEAD_SHA" ] || [ "$current_branch" != "$BRANCH" ]; then
     push_error "source HEAD or branch changed before snapshot push" "Retry with a stable worktree."
   fi

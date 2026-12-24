@@ -103,6 +103,275 @@ init_committed_repo() {
   git -C "$repo" commit -qm baseline
 }
 
+restore_ref() (
+  git init -q "$3" && cd "$3" && git fetch -q "$1" "$2" &&
+    printf '%s\n' '* -text -ident -filter !working-tree-encoding' > .git/info/attributes &&
+    git -c core.autocrlf=false checkout -q --detach FETCH_HEAD
+)
+
+# Detached worktrees share a commit and a remote, but retain separate snapshots.
+detached_proof() (
+  src="$ROOT/branches"
+  dest="$ROOT/branches.git"
+  init_committed_repo "$src"
+  git init -q --bare "$dest" && git -C "$src" remote add origin "$dest" || exit 1
+  export PADO_TEST_APPROVED_REMOTE=1
+  original=$(bash "$MIRROR" "$src") || exit 1
+  host=$(hostname -s | tr -d '\n' | tr -c 'A-Za-z0-9._-' '-')
+  prefix="refs/pado-wip/$host"
+  [ "$(snapshot_ref "$dest")" = "$prefix/$(git -C "$src" symbolic-ref --short HEAD)" ] || exit 1
+  head=$(git -C "$src" rev-parse HEAD) || exit 1
+  legacy="$prefix/detached-${head:0:12}"
+  git -C "$dest" update-ref "$legacy" "$original" || exit 1
+  for id in one two; do
+    dir="$ROOT/tree-$id"
+    git -C "$src" worktree add -q --detach "$dir" || exit 1
+    git_dir=$(git -C "$dir" rev-parse --absolute-git-dir) || exit 1
+    digest=$(printf %s "$git_dir" | git -C "$dir" hash-object --stdin) || exit 1
+    ref="$legacy-${digest:0:12}"
+    printf '%s\n' "$id" > "$dir/tracked.txt"
+    bash "$MIRROR" "$dir" >/dev/null || exit 1
+    if [ "$id" = one ]; then first=$ref; else second=$ref; fi
+  done
+  [ "$first" != "$second" ] && [ "$(git -C "$dest" for-each-ref refs/pado-wip | wc -l)" -eq 4 ] &&
+    restore_ref "$dest" "$first" "$ROOT/first" && restore_ref "$dest" "$second" "$ROOT/second" &&
+    cmp -s "$ROOT/tree-one/tracked.txt" "$ROOT/first/tracked.txt" &&
+    cmp -s "$ROOT/tree-two/tracked.txt" "$ROOT/second/tracked.txt" || exit 1
+  printf 'edited\n' > "$dir/tracked.txt"
+  updated=$(bash "$MIRROR" "$dir") && [ "$(git -C "$dest" rev-parse "$second")" = "$updated" ] &&
+    [ "$(git -C "$dest" show "$second:tracked.txt")" = edited ] &&
+    [ "$(git -C "$dest" rev-parse "$legacy")" = "$original" ] &&
+    restore_ref "$dest" "$legacy" "$ROOT/legacy" &&
+    cmp -s "$src/tracked.txt" "$ROOT/legacy/tracked.txt" &&
+    ! grep -qF "$git_dir" "$PADO_LOG" "$ERR"
+)
+if detached_proof 2> "$ERR"; then
+  ok "detached worktrees restore independently and preserve branch and legacy refs"
+else
+  bad "detached snapshot isolation or restore failed"
+fi
+
+# Fail HEAD commands independently, including the final pre-push read.
+mkdir "$WORK/head-bin" || exit 1
+cat > "$WORK/head-bin/git" <<'STUB'
+#!/bin/bash
+case "$3" in
+  rev-parse) [ "$4" = --verify ] || exec "$REAL" "$@" ;;
+  symbolic-ref) ;;
+  hash-object) [ "$4" = --stdin ] || exec "$REAL" "$@" ;;
+  show-ref) [ "$4" = --exists ] || exec "$REAL" "$@" ;;
+  *) exec "$REAL" "$@" ;;
+esac
+case "$FAIL_AT:$3" in
+  late:rev-parse|detached-late:symbolic-ref) [ -e "$MARK" ] && exit 128; : > "$MARK" ;;
+  both:symbolic-ref|both:rev-parse|"$3:$3") exit 128 ;;
+esac
+exec "$REAL" "$@"
+STUB
+chmod +x "$WORK/head-bin/git"
+head_failure() (
+  src="$ROOT/branches"
+  dest="$ROOT/branches.git"
+  case "$1" in
+    hash-object|detached-late) src="$ROOT/tree-one" ;;
+    show-ref) git -C "$src" symbolic-ref HEAD refs/heads/missing || exit 1 ;;
+    broken) printf 'invalid\n' > "$src/.git/refs/heads/missing" ;;
+  esac
+  printf 'new edit\n' > "$src/tracked.txt"
+  before=$(git -C "$dest" for-each-ref) || exit 1
+  REAL=$(command -v git) MARK="$WORK/head-read-$1" FAIL_AT="$1" PATH="$WORK/head-bin:$PATH" \
+    PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$src" > "$OUT" 2> "$ERR"
+  [ "$?" = 1 ] && one_reason ERROR &&
+    { [[ "$1" != *late ]] || grep -qF 'destination 1 (0/1 updated)' "$ERR"; } &&
+    [ "$(git -C "$dest" for-each-ref)" = "$before" ]
+)
+for failure in symbolic-ref rev-parse both late detached-late hash-object show-ref broken; do
+  if head_failure "$failure"; then
+    ok "source lookup failure stopped safely ($failure)"
+  else
+    bad "source lookup failure mishandled ($failure)"
+  fi
+done
+
+# Compare both the stored blobs and a checkout with conversions disabled.
+bytes_proof() (
+  src="$ROOT/bytes-$1"
+  dest="$src.git"
+  recovered="$src-out"
+  init_committed_repo "$src"
+  git init -q --bare "$dest" && git -C "$src" remote add origin "$dest" || exit 1
+  printf 'first\r\nlast' > "$src/tracked.txt"
+  printf 'first\nlast\n' > "$src/lf"
+  printf 'first\r\nlast\n' > "$src/mixed"
+  printf 'binary\0\r\n' > "$src/binary"
+  if [ "$1" = input ] || [ "$1" = true ]; then
+    git -C "$src" config core.autocrlf "$1"
+    git -C "$src" config core.safecrlf true
+  fi
+  if [ "$1" = attrs ]; then
+    git -C "$src" config core.autocrlf input
+    cat > "$src/.gitattributes" <<'ATTR'
+[attr]normalize text eol=lf
+tracked.txt text
+mixed text=auto
+lf eol=crlf
+*.odd normalize
+legacy crlf
+expanded ident
+wide working-tree-encoding=UTF-16
+unfinished working-tree-encoding=UTF-16
+link text
+ATTR
+    odd=$'-한글 "\\\npath.odd'
+    printf 'run\r\n' > "$src/$odd"
+    chmod +x "$src/$odd"
+    ln -s tracked.txt "$src/link" || exit 1
+    printf 'legacy\r\n' > "$src/legacy"
+    printf '%s\n' '$Id: example $' > "$src/expanded"
+    printf '\377\376a\0\r\0\n\0' > "$src/wide"
+    printf 'unfinished' > "$src/unfinished"
+  fi
+  sha=$(PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$src") || exit 1
+  restore_ref "$dest" "$(snapshot_ref "$dest")" "$recovered" || exit 1
+  for file in "$src"/* "$src"/.gitattributes; do
+    [ -f "$file" ] && [ ! -L "$file" ] || continue
+    git -C "$dest" cat-file blob "$sha:${file##*/}" > "$WORK/stored" &&
+      cmp -s "$file" "$WORK/stored" && cmp -s "$file" "$recovered/${file##*/}" || exit 1
+  done
+  [ "$1" != attrs ] || { [ -x "$recovered/$odd" ] && [ "$(readlink "$recovered/link")" = tracked.txt ]; }
+)
+for setting in plain input true attrs; do
+  if bytes_proof "$setting" 2> "$ERR"; then
+    ok "snapshot and restore preserve bytes ($setting)"
+  else
+    bad "snapshot or restore changed bytes ($setting)"
+  fi
+done
+
+# ident would remove the marker before scanning a normalized blob.
+bytes_src="$ROOT/bytes-attrs"
+before_bytes=$(git -C "$bytes_src.git" for-each-ref) || exit 1
+marker="s""k-$(printf '%016d' 1)"
+printf '$Id: %s $\n' "$marker" > "$bytes_src/expanded"
+PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$bytes_src" > "$OUT" 2> "$ERR"
+if [ "$?" = 4 ] && one_reason content-pattern && ! grep -qF "$marker" "$ERR" "$PADO_LOG" &&
+    [ "$(git -C "$bytes_src.git" for-each-ref)" = "$before_bytes" ]; then
+  ok "raw ident blob scanned without leaking the value"
+else
+  bad "raw ident secret gate failed"
+fi
+printf 'ordinary\n' > "$bytes_src/expanded"
+
+# Git sends the original object even if a local replacement looks harmless.
+REPLACED_SRC="$ROOT/replaced"
+init_committed_repo "$REPLACED_SRC"
+git init -q --bare "$REPLACED_SRC.git" || exit 1
+git -C "$REPLACED_SRC" remote add origin "$REPLACED_SRC.git" || exit 1
+printf '%s\n' "$marker" > "$REPLACED_SRC/note"
+marker_oid=$(git -C "$REPLACED_SRC" hash-object -w note) || exit 1
+git -C "$REPLACED_SRC" replace "$marker_oid" "$(git -C "$REPLACED_SRC" rev-parse HEAD:tracked.txt)" || exit 1
+PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$REPLACED_SRC" > "$OUT" 2> "$ERR"
+if [ "$?" = 4 ] && one_reason content-pattern && [ -z "$(git -C "$REPLACED_SRC.git" for-each-ref)" ]; then
+  ok "secret behind a replacement object blocked"
+else
+  bad "secret gate read a replacement object"
+fi
+
+mkdir "$WORK/raw-bin" || exit 1
+cat > "$WORK/raw-bin/git" <<'STUB'
+#!/bin/bash
+if [ "$3" = add ]; then
+  "$REAL" "$@" && rm "$2/legacy"
+  exit $?
+fi
+exec "$REAL" "$@"
+STUB
+chmod +x "$WORK/raw-bin/git"
+REAL=$(command -v git) PATH="$WORK/raw-bin:$PATH" PADO_TEST_APPROVED_REMOTE=1 PADO_LOG="$WORK/raw.log" \
+  bash "$MIRROR" "$bytes_src" > "$OUT" 2> "$ERR"
+if [ "$?" = 1 ] && one_reason legacy && ! grep -qF legacy "$WORK/raw.log" &&
+    [ "$(git -C "$bytes_src.git" for-each-ref)" = "$before_bytes" ]; then
+  ok "missing raw input reported only on stderr before sending"
+else
+  bad "missing raw input mishandled"
+fi
+
+# A driver can look like an attribute state or become active after check-attr.
+mkdir "$WORK/driver-bin" || exit 1
+cat > "$WORK/driver-bin/git" <<'STUB'
+#!/bin/bash
+case "$3" in
+  config)
+    if [[ "$*" = *filter* ]]; then
+      echo call >> "$TEST_DIR/config-calls"
+      [ "$CASE" != enum ] || exit 128
+    fi ;;
+  check-attr)
+    if [ "$CASE" = changed ]; then
+      "$REAL" "$@" || exit 1
+      printf 'payload filter=MiX=ed\047"driver\n' > "$2/.gitattributes"
+      exit 0
+    fi ;;
+  add)
+    [ "$("$REAL" -C "$2" config test.count)" = keep ] &&
+      [ "$("$REAL" -C "$2" config test.param)" = keep ] || exit 1
+    for key in "filter.MiX=ed'\"driver.clean" "filter.space ' = driver.smudge" filter.unset.clean filter.unspecified.process; do
+      value=$("$REAL" -C "$2" config "$key") && [ -z "$value" ] || exit 1
+    done
+    ;;
+esac
+exec "$REAL" "$@"
+STUB
+chmod +x "$WORK/driver-bin/git"
+driver_proof() (
+  export CASE="$1" TEST_DIR="$ROOT/driver-$1" REAL=$(command -v git)
+  src="$TEST_DIR/src"
+  dest="$TEST_DIR/dest.git"
+  init_committed_repo "$src"
+  git init -q --bare "$dest" && git -C "$src" remote add origin "$dest" || exit 1
+  export PADO_LOG="$TEST_DIR/log" PADO_TEST_APPROVED_REMOTE=1
+  command='touch "$TEST_DIR/called"; exit 1'
+  git -C "$src" config "filter.MiX=ed'\"driver.clean" "$command" || exit 1
+  git -C "$src" config "filter.space ' = driver.smudge" "$command" || exit 1
+  export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=test.count GIT_CONFIG_VALUE_0=keep
+  export GIT_CONFIG_KEY_1=filter.unset.clean GIT_CONFIG_VALUE_1="$command"
+  export GIT_CONFIG_PARAMETERS="'test.param=keep' 'filter.unspecified.process=$command'"
+  git -C "$src" config filter.unset.required true
+  git -C "$src" config filter.unspecified.required true
+  file=payload
+  case "$1" in
+    unset|unspecified) printf 'payload filter=%s\n' "$1" > "$src/.git/info/attributes" ;;
+    disabled) printf 'payload -filter\n' > "$src/.gitattributes" ;;
+    blocked|sensitive)
+      file=$'odd name\nline.filtered'
+      [ "$1" = blocked ] || file="hidden-$marker.filtered"
+      printf '*.filtered filter=ordinary\n' > "$src/.gitattributes" ;;
+  esac
+  printf 'original\r\n' > "$src/$file"
+  PATH="$WORK/driver-bin:$PATH" bash "$MIRROR" "$src" > "$OUT" 2> "$ERR"
+  rc=$?
+  [ ! -e "$TEST_DIR/called" ] || exit 1
+  case "$1" in
+    enum) [ "$rc" = 1 ] && [ -s "$TEST_DIR/config-calls" ] && one_reason ERROR &&
+            [ -z "$(snapshot_ref "$dest")" ] ;;
+    blocked|sensitive)
+      [ "$rc" = 4 ] && one_reason external-filter && [ -z "$(snapshot_ref "$dest")" ] &&
+        grep -qF 'reason=external-filter (path and value not recorded)' "$PADO_LOG" &&
+        ! grep -qE 'odd|hidden|filtered' "$PADO_LOG" || exit 1
+      if [ "$1" = blocked ]; then grep -qF "$(printf '%q' "$file")" "$ERR"
+      else ! grep -qF hidden "$ERR"; fi ;;
+    *) [ "$rc" = 0 ] && git -C "$dest" cat-file blob "$(cat "$OUT"):payload" > "$TEST_DIR/stored" &&
+         cmp -s "$src/payload" "$TEST_DIR/stored" && [ "$(wc -l < "$TEST_DIR/config-calls")" -eq 1 ] ;;
+  esac
+)
+for driver_case in unset unspecified changed disabled unused blocked sensitive enum; do
+  if driver_proof "$driver_case" 2> "$WORK/driver-errors"; then
+    ok "filter isolation ($driver_case)"
+  else
+    bad "filter isolation failed ($driver_case)"
+  fi
+done
+
 # Primary repository: dirty + staged + untracked + ignored + stash.
 SRC="$ROOT/src"
 BARE="$ROOT/remote.git"
@@ -387,7 +656,8 @@ git -C "$UNBORN_SRC" remote add origin "$UNBORN_BARE"
 PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$UNBORN_SRC" origin >/dev/null
 rc=$?
 UNBORN_REF=$(snapshot_ref "$UNBORN_BARE")
-if [ "$rc" = 0 ] && [ -n "$UNBORN_REF" ]; then
+if [ "$rc" = 0 ] && [ -n "$UNBORN_REF" ] && \
+    [ "${UNBORN_REF#refs/pado-wip/*/}" = "$(git -C "$UNBORN_SRC" symbolic-ref --short HEAD)" ]; then
   ok "unborn repository mirrored with synthetic identity"
 else
   bad "unborn repository or synthetic identity failed"
@@ -1028,7 +1298,7 @@ git init -q --bare "$FILTER_BARE"
 git -C "$FILTER_SRC" remote add origin "$FILTER_BARE"
 PADO_FILTER_MARKER="$FILTER_MARKER" \
 PADO_TEST_APPROVED_REMOTE=1 \
-  bash "$MIRROR" "$FILTER_SRC" origin >/dev/null
+  bash "$MIRROR" "$FILTER_SRC" origin >/dev/null 2> "$ERR"
 rc=$?
 filter_refs=$(git -C "$FILTER_BARE" for-each-ref | wc -l | tr -d ' ')
 if [ "$rc" = 4 ] && [ "$filter_refs" = 0 ] && [ ! -e "$FILTER_MARKER" ]; then
@@ -1062,7 +1332,7 @@ run_attr_mirror() {
   : > "$ATTR_CALLS"
   PADO_ATTR_MODE="$1" PADO_ATTR_CALLS="$ATTR_CALLS" PADO_REAL_GIT="$REAL_GIT" \
   PATH="$ATTR_BIN:$PATH" PADO_TEST_APPROVED_REMOTE=1 PADO_FILTER_MARKER="$FILTER_MARKER" \
-    bash "$MIRROR" "$ATTR_SRC" origin >/dev/null
+    bash "$MIRROR" "$ATTR_SRC" origin >/dev/null 2> "$ERR"
   rc=$?
   attr_refs=$(git -C "$ATTR_BARE" for-each-ref) || exit 1
 }
@@ -1375,8 +1645,7 @@ restore_snapshot() (
   [ "$push_url" = "$(git config --local --get-all pado.approvedRemote)" ] || exit 1
   refs=$(git ls-remote --refs "$push_url" 'refs/pado-wip/*') || exit 1
   ref=$(printf '%s\n' "$refs" | awk '$2 !~ /^refs\/pado-wip\/_probe\// {print $2; exit}')
-  [ -n "$ref" ] && git init -q "$ROOT/recovered" && cd "$ROOT/recovered" \
-    && git fetch "$push_url" "$ref" 2>/dev/null && git checkout --detach FETCH_HEAD 2>/dev/null \
+  [ -n "$ref" ] && restore_ref "$push_url" "$ref" "$ROOT/recovered" && cd "$ROOT/recovered" \
     && [ "$(git rev-parse HEAD)" = "$split_sha" ] && diff -r -x .git "$SPLIT_SRC" . >/dev/null
 )
 if split_sha=$(PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$SPLIT_SRC" 2> "$ERR") \
