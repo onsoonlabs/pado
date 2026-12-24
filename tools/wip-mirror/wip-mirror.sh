@@ -156,9 +156,23 @@ FILTER_PATHS="$TMP_WORK/filter-paths"
 TREE_ENTRIES="$TMP_WORK/tree-entries"
 trap 'rm -rf -- "$TMP_WORK"' EXIT
 
+snapshot_git() {
+  GIT_INDEX_FILE="$TMP_INDEX" git -C "$REPO" "$@"
+}
+
+# Keep all index stages but drop flags that hide worktree edits.
+if ! git -C "$REPO" ls-files -s -z > "$TMP_WORK/index-entries" 2>/dev/null; then
+  log "ERROR: could not enumerate source index"
+  exit 1
+fi
+if ! snapshot_git update-index -z --index-info < "$TMP_WORK/index-entries" 2>/dev/null; then
+  log "ERROR: could not build snapshot index"
+  exit 1
+fi
+
 # Reject external clean filters before `git add` can invoke them. Supporting an
 # external object store requires separately validating its payload and endpoint.
-if ! git -C "$REPO" ls-files --cached --others --exclude-standard -z > "$FILTER_PATHS"; then
+if ! snapshot_git ls-files --cached --others --exclude-standard -z > "$FILTER_PATHS" 2>/dev/null; then
   log "ERROR: could not enumerate snapshot candidates"
   exit 1
 fi
@@ -168,7 +182,7 @@ filter_error() {
 }
 
 FILTER_RESULTS="$TMP_WORK/filter-results"
-git -C "$REPO" check-attr --stdin -z filter < "$FILTER_PATHS" > "$FILTER_RESULTS" || filter_error
+snapshot_git check-attr --stdin -z filter < "$FILTER_PATHS" > "$FILTER_RESULTS" || filter_error
 
 # Validate the entire response before reporting a blocked filter.
 filter_blocked=0
@@ -196,15 +210,10 @@ fi
 
 # Build the exact tree first. The secret gate scans these immutable blobs, so a
 # concurrent edit can only wait for the next mirror; it cannot enter unscanned.
-if HEAD_SHA=$(git -C "$REPO" rev-parse --verify HEAD 2>/dev/null); then
-  GIT_INDEX_FILE="$TMP_INDEX" git -C "$REPO" read-tree "$HEAD_SHA" || exit 1
-else
-  HEAD_SHA="unborn"
-  GIT_INDEX_FILE="$TMP_INDEX" git -C "$REPO" read-tree --empty || exit 1
+if ! snapshot_git add -A || ! TREE=$(snapshot_git write-tree); then
+  log "ERROR: could not build snapshot tree"
+  exit 1
 fi
-
-GIT_INDEX_FILE="$TMP_INDEX" git -C "$REPO" add -A || exit 1
-TREE=$(GIT_INDEX_FILE="$TMP_INDEX" git -C "$REPO" write-tree) || exit 1
 
 BLOCKED_REASON=""
 SECRET_PATTERN="(^|[^A-Za-z0-9_])(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{10,}|xox[baprs]-)|PRIVATE"" KEY|(api[_-]?key|secret|token|password)[[:space:]]*[:=][[:space:]]*['\"]?[^[:space:]'\"]{12,}"
@@ -275,6 +284,7 @@ HOST=$(printf '%s' "$HOST" | tr -c 'A-Za-z0-9._-' '-')
 [ -n "$HOST" ] || HOST="host"
 PROBE="refs/pado-wip/_probe/$HOST/$$-$(date +%s)-${RANDOM:-0}"
 
+HEAD_SHA=$(git -C "$REPO" rev-parse --verify HEAD 2>/dev/null) || HEAD_SHA="unborn"
 if branch=$(git -C "$REPO" symbolic-ref --quiet --short HEAD 2>/dev/null); then
   :
 elif [ "$HEAD_SHA" = "unborn" ]; then

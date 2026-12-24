@@ -351,6 +351,113 @@ else
   bad "unborn repository or synthetic identity failed"
 fi
 
+# 13a. Ignored paths follow the current index, with worktree contents.
+INDEX_SRC="$ROOT/index-src"
+INDEX_BARE="$ROOT/index.git"
+init_committed_repo "$INDEX_SRC"
+git init -q --bare "$INDEX_BARE" || exit 1
+git -C "$INDEX_SRC" remote add origin "$INDEX_BARE" || exit 1
+printf 'tracked.txt\n*.ignored\n' > "$INDEX_SRC/.gitignore"
+git -C "$INDEX_SRC" rm -q --cached tracked.txt || exit 1
+printf 'staged\n' > "$INDEX_SRC/forced.ignored"
+git -C "$INDEX_SRC" add -f forced.ignored || exit 1
+printf 'edited\n' > "$INDEX_SRC/forced.ignored"
+capture "$INDEX_SRC" "$ROOT/index-before"
+PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$INDEX_SRC" origin >/dev/null
+rc=$?
+capture "$INDEX_SRC" "$ROOT/index-after"
+INDEX_REF=$(snapshot_ref "$INDEX_BARE")
+if [ "$rc" = 0 ] && [ -n "$INDEX_REF" ] \
+    && [ "$(git -C "$INDEX_BARE" show "$INDEX_REF:forced.ignored" 2>/dev/null)" = edited ]; then
+  ok "force-added ignored file mirrored with worktree edits"
+else
+  bad "force-added ignored file missing or stale"
+fi
+if [ "$rc" = 0 ] && removed=$(git -C "$INDEX_BARE" ls-tree "$INDEX_REF" -- tracked.txt) \
+    && [ -z "$removed" ]; then
+  ok "ignored file removed from the index stayed out"
+else
+  bad "ignored file removed from the index reappeared"
+fi
+if cmp -s "$ROOT/index-before" "$ROOT/index-after"; then
+  ok "ignored path staging and source state stayed unchanged"
+else
+  bad "source state changed while mirroring ignored paths"
+fi
+
+# 13b. An ignored path removed from the index must never run its filter.
+printf 'tracked.txt filter=removed\n' > "$INDEX_SRC/.gitattributes"
+git -C "$INDEX_SRC" config filter.removed.clean ': > "$PADO_FILTER_MARKER"; cat' || exit 1
+if PADO_FILTER_MARKER="$ROOT/removed-filter" PADO_TEST_APPROVED_REMOTE=1 \
+    bash "$MIRROR" "$INDEX_SRC" origin >/dev/null && [ ! -e "$ROOT/removed-filter" ]; then
+  ok "ignored path removed from the index did not run its filter"
+else
+  bad "removed path triggered its filter or blocked the mirror"
+fi
+
+# 13c. Index flags must not hide edits.
+FLAGS_SRC="$ROOT/flags-src"
+FLAGS_BARE="$ROOT/flags.git"
+init_committed_repo "$FLAGS_SRC"
+git init -q --bare "$FLAGS_BARE" || exit 1
+git -C "$FLAGS_SRC" remote add origin "$FLAGS_BARE" || exit 1
+git -C "$FLAGS_SRC" update-index --assume-unchanged tracked.txt || exit 1
+printf 'changed\n' > "$FLAGS_SRC/tracked.txt"
+printf 'staged\n' > "$FLAGS_SRC/skipped.txt"
+git -C "$FLAGS_SRC" add skipped.txt || exit 1
+git -C "$FLAGS_SRC" update-index --skip-worktree skipped.txt || exit 1
+printf 'updated\n' > "$FLAGS_SRC/skipped.txt"
+printf 'pending\n' > "$FLAGS_SRC/pending.txt"
+git -C "$FLAGS_SRC" add -N pending.txt || exit 1
+if PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$FLAGS_SRC" origin >/dev/null \
+    && flags_ref=$(snapshot_ref "$FLAGS_BARE") && [ -n "$flags_ref" ] \
+    && [ "$(git -C "$FLAGS_BARE" show "$flags_ref:tracked.txt")" = changed ] \
+    && [ "$(git -C "$FLAGS_BARE" show "$flags_ref:skipped.txt")" = updated ] \
+    && [ "$(git -C "$FLAGS_BARE" show "$flags_ref:pending.txt")" = pending ]; then
+  ok "assume-unchanged, skip-worktree and intent-to-add contents mirrored"
+else
+  bad "index flags hid worktree contents"
+fi
+
+# 13d. Mirror the unresolved file, including the conflict markers.
+CONFLICT_SRC="$ROOT/conflict-src"
+CONFLICT_BARE="$ROOT/conflict.git"
+init_committed_repo "$CONFLICT_SRC"
+git init -q --bare "$CONFLICT_BARE" || exit 1
+git -C "$CONFLICT_SRC" remote add origin "$CONFLICT_BARE" || exit 1
+git -C "$CONFLICT_SRC" checkout -qb side || exit 1
+printf 'side\n' > "$CONFLICT_SRC/tracked.txt"
+git -C "$CONFLICT_SRC" commit -qam side || exit 1
+git -C "$CONFLICT_SRC" checkout -q - || exit 1
+printf 'local\n' > "$CONFLICT_SRC/tracked.txt"
+git -C "$CONFLICT_SRC" commit -qam local || exit 1
+git -C "$CONFLICT_SRC" merge side >/dev/null
+[ "$?" = 1 ] && grep -q '^<<<<<<< ' "$CONFLICT_SRC/tracked.txt" || exit 1
+cp "$CONFLICT_SRC/tracked.txt" "$ROOT/conflicted" || exit 1
+if PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$CONFLICT_SRC" origin >/dev/null \
+    && conflict_ref=$(snapshot_ref "$CONFLICT_BARE") && [ -n "$conflict_ref" ] \
+    && git -C "$CONFLICT_BARE" show "$conflict_ref:tracked.txt" > "$ROOT/mirrored-conflict" \
+    && cmp -s "$ROOT/conflicted" "$ROOT/mirrored-conflict"; then
+  ok "unresolved merge mirrored with conflict markers"
+else
+  bad "unresolved merge contents differed"
+fi
+
+# 13e. The linked worktree has its own forced addition and still tracks the baseline.
+LINKED="$ROOT/linked"
+git -C "$INDEX_SRC" worktree add -q --detach "$LINKED" || exit 1
+cp "$INDEX_SRC/.gitignore" "$LINKED/.gitignore" || exit 1
+printf 'linked\n' > "$LINKED/linked.ignored"
+git -C "$LINKED" add -f linked.ignored || exit 1
+if linked_sha=$(PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$LINKED" origin) \
+    && [ -n "$linked_sha" ] \
+    && [ "$(git -C "$INDEX_BARE" show "$linked_sha:linked.ignored" 2>/dev/null)" = linked ] \
+    && git -C "$INDEX_BARE" cat-file -e "$linked_sha:tracked.txt"; then
+  ok "linked worktree mirrored from its own index"
+else
+  bad "linked worktree index was ignored"
+fi
+
 # GitHub API behavior is simulated by a local gh stub. No network is used.
 mkdir -p "$ROOT/bin" || exit 1
 GH_STUB="$ROOT/bin/gh"
@@ -619,13 +726,18 @@ for rewrite in insteadOf pushInsteadOf; do
   check_approval 3 "chained $rewrite refused before push"
 done
 
-# 20. Candidate-path enumeration errors stop before any remote write.
+# 20. Index and candidate enumeration errors stop before any remote write.
 ENUM_BIN="$ROOT/enum-bin"
 mkdir -p "$ENUM_BIN"
 cat > "$ENUM_BIN/git" <<'STUB'
 #!/bin/bash
 for arg in "$@"; do
+  if [ "$arg" = push ] && [ -n "${PADO_PUSH_MARKER:-}" ]; then
+    : > "$PADO_PUSH_MARKER"
+    exit 0
+  fi
   if [ "$arg" = "$PADO_FAIL_GIT_SUBCOMMAND" ]; then
+    if [ "$arg" = -s ]; then "$PADO_REAL_GIT" "$@"; fi
     exit 9
   fi
 done
@@ -638,18 +750,19 @@ FILES_BARE="$ROOT/files-enum-remote.git"
 init_committed_repo "$FILES_SRC"
 git init -q --bare "$FILES_BARE"
 git -C "$FILES_SRC" remote add origin "$FILES_BARE"
-PADO_FAIL_GIT_SUBCOMMAND="ls-files" \
-PADO_REAL_GIT="$REAL_GIT" \
-PATH="$ENUM_BIN:$PATH" \
-PADO_TEST_APPROVED_REMOTE=1 \
-  bash "$MIRROR" "$FILES_SRC" origin >/dev/null
-rc=$?
-files_enum_refs=$(git -C "$FILES_BARE" for-each-ref | wc -l | tr -d ' ')
-if [ "$rc" = 1 ] && [ "$files_enum_refs" = 0 ]; then
-  ok "candidate-path enumeration error stopped before remote writes"
-else
-  bad "candidate-path enumeration error failed open"
-fi
+for stage in -s update-index --cached; do
+  PADO_FAIL_GIT_SUBCOMMAND="$stage" PADO_REAL_GIT="$REAL_GIT" PATH="$ENUM_BIN:$PATH" \
+  PADO_LOG="$ROOT/enum-$stage.log" PADO_PUSH_MARKER="$ROOT/push-$stage" PADO_TEST_APPROVED_REMOTE=1 \
+    bash "$MIRROR" "$FILES_SRC" origin >/dev/null
+  rc=$?
+  files_enum_refs=$(git -C "$FILES_BARE" for-each-ref | wc -l | tr -d ' ')
+  if [ "$rc" = 1 ] && [ "$files_enum_refs" = 0 ] && [ ! -e "$ROOT/push-$stage" ] \
+      && grep -q 'ERROR:' "$ROOT/enum-$stage.log"; then
+    ok "index or candidate failure ($stage) logged before remote writes"
+  else
+    bad "index or candidate failure ($stage) mishandled"
+  fi
+done
 
 # 21. Snapshot-tree enumeration errors stop before any remote write.
 TREE_SRC="$ROOT/tree-enum-src"
