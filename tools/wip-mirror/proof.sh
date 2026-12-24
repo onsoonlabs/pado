@@ -351,6 +351,113 @@ else
   bad "unborn repository or synthetic identity failed"
 fi
 
+# 13a. Ignored paths follow the current index, with worktree contents.
+INDEX_SRC="$ROOT/index-src"
+INDEX_BARE="$ROOT/index.git"
+init_committed_repo "$INDEX_SRC"
+git init -q --bare "$INDEX_BARE" || exit 1
+git -C "$INDEX_SRC" remote add origin "$INDEX_BARE" || exit 1
+printf 'tracked.txt\n*.ignored\n' > "$INDEX_SRC/.gitignore"
+git -C "$INDEX_SRC" rm -q --cached tracked.txt || exit 1
+printf 'staged\n' > "$INDEX_SRC/forced.ignored"
+git -C "$INDEX_SRC" add -f forced.ignored || exit 1
+printf 'edited\n' > "$INDEX_SRC/forced.ignored"
+capture "$INDEX_SRC" "$ROOT/index-before"
+PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$INDEX_SRC" origin >/dev/null
+rc=$?
+capture "$INDEX_SRC" "$ROOT/index-after"
+INDEX_REF=$(snapshot_ref "$INDEX_BARE")
+if [ "$rc" = 0 ] && [ -n "$INDEX_REF" ] \
+    && [ "$(git -C "$INDEX_BARE" show "$INDEX_REF:forced.ignored" 2>/dev/null)" = edited ]; then
+  ok "force-added ignored file mirrored with worktree edits"
+else
+  bad "force-added ignored file missing or stale"
+fi
+if [ "$rc" = 0 ] && removed=$(git -C "$INDEX_BARE" ls-tree "$INDEX_REF" -- tracked.txt) \
+    && [ -z "$removed" ]; then
+  ok "ignored file removed from the index stayed out"
+else
+  bad "ignored file removed from the index reappeared"
+fi
+if cmp -s "$ROOT/index-before" "$ROOT/index-after"; then
+  ok "ignored path staging and source state stayed unchanged"
+else
+  bad "source state changed while mirroring ignored paths"
+fi
+
+# 13b. An ignored path removed from the index must never run its filter.
+printf 'tracked.txt filter=removed\n' > "$INDEX_SRC/.gitattributes"
+git -C "$INDEX_SRC" config filter.removed.clean ': > "$PADO_FILTER_MARKER"; cat' || exit 1
+if PADO_FILTER_MARKER="$ROOT/removed-filter" PADO_TEST_APPROVED_REMOTE=1 \
+    bash "$MIRROR" "$INDEX_SRC" origin >/dev/null && [ ! -e "$ROOT/removed-filter" ]; then
+  ok "ignored path removed from the index did not run its filter"
+else
+  bad "removed path triggered its filter or blocked the mirror"
+fi
+
+# 13c. Index flags must not hide edits.
+FLAGS_SRC="$ROOT/flags-src"
+FLAGS_BARE="$ROOT/flags.git"
+init_committed_repo "$FLAGS_SRC"
+git init -q --bare "$FLAGS_BARE" || exit 1
+git -C "$FLAGS_SRC" remote add origin "$FLAGS_BARE" || exit 1
+git -C "$FLAGS_SRC" update-index --assume-unchanged tracked.txt || exit 1
+printf 'changed\n' > "$FLAGS_SRC/tracked.txt"
+printf 'staged\n' > "$FLAGS_SRC/skipped.txt"
+git -C "$FLAGS_SRC" add skipped.txt || exit 1
+git -C "$FLAGS_SRC" update-index --skip-worktree skipped.txt || exit 1
+printf 'updated\n' > "$FLAGS_SRC/skipped.txt"
+printf 'pending\n' > "$FLAGS_SRC/pending.txt"
+git -C "$FLAGS_SRC" add -N pending.txt || exit 1
+if PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$FLAGS_SRC" origin >/dev/null \
+    && flags_ref=$(snapshot_ref "$FLAGS_BARE") && [ -n "$flags_ref" ] \
+    && [ "$(git -C "$FLAGS_BARE" show "$flags_ref:tracked.txt")" = changed ] \
+    && [ "$(git -C "$FLAGS_BARE" show "$flags_ref:skipped.txt")" = updated ] \
+    && [ "$(git -C "$FLAGS_BARE" show "$flags_ref:pending.txt")" = pending ]; then
+  ok "assume-unchanged, skip-worktree and intent-to-add contents mirrored"
+else
+  bad "index flags hid worktree contents"
+fi
+
+# 13d. Mirror the unresolved file, including the conflict markers.
+CONFLICT_SRC="$ROOT/conflict-src"
+CONFLICT_BARE="$ROOT/conflict.git"
+init_committed_repo "$CONFLICT_SRC"
+git init -q --bare "$CONFLICT_BARE" || exit 1
+git -C "$CONFLICT_SRC" remote add origin "$CONFLICT_BARE" || exit 1
+git -C "$CONFLICT_SRC" checkout -qb side || exit 1
+printf 'side\n' > "$CONFLICT_SRC/tracked.txt"
+git -C "$CONFLICT_SRC" commit -qam side || exit 1
+git -C "$CONFLICT_SRC" checkout -q - || exit 1
+printf 'local\n' > "$CONFLICT_SRC/tracked.txt"
+git -C "$CONFLICT_SRC" commit -qam local || exit 1
+git -C "$CONFLICT_SRC" merge side >/dev/null
+[ "$?" = 1 ] && grep -q '^<<<<<<< ' "$CONFLICT_SRC/tracked.txt" || exit 1
+cp "$CONFLICT_SRC/tracked.txt" "$ROOT/conflicted" || exit 1
+if PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$CONFLICT_SRC" origin >/dev/null \
+    && conflict_ref=$(snapshot_ref "$CONFLICT_BARE") && [ -n "$conflict_ref" ] \
+    && git -C "$CONFLICT_BARE" show "$conflict_ref:tracked.txt" > "$ROOT/mirrored-conflict" \
+    && cmp -s "$ROOT/conflicted" "$ROOT/mirrored-conflict"; then
+  ok "unresolved merge mirrored with conflict markers"
+else
+  bad "unresolved merge contents differed"
+fi
+
+# 13e. The linked worktree has its own forced addition and still tracks the baseline.
+LINKED="$ROOT/linked"
+git -C "$INDEX_SRC" worktree add -q --detach "$LINKED" || exit 1
+cp "$INDEX_SRC/.gitignore" "$LINKED/.gitignore" || exit 1
+printf 'linked\n' > "$LINKED/linked.ignored"
+git -C "$LINKED" add -f linked.ignored || exit 1
+if linked_sha=$(PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$LINKED" origin) \
+    && [ -n "$linked_sha" ] \
+    && [ "$(git -C "$INDEX_BARE" show "$linked_sha:linked.ignored" 2>/dev/null)" = linked ] \
+    && git -C "$INDEX_BARE" cat-file -e "$linked_sha:tracked.txt"; then
+  ok "linked worktree mirrored from its own index"
+else
+  bad "linked worktree index was ignored"
+fi
+
 # GitHub API behavior is simulated by a local gh stub. No network is used.
 mkdir -p "$ROOT/bin" || exit 1
 GH_STUB="$ROOT/bin/gh"
@@ -395,6 +502,10 @@ chmod +x "$GH_STUB" || exit 1
 REAL_GIT=$(command -v git) || exit 1
 cat > "$ROOT/bin/git" <<'STUB'
 #!/bin/bash
+# Simulate an empty GitHub remote, keeping real URL resolution.
+if [ "$3" = ls-remote ] && [ "$4" != --get-url ]; then
+  exit 0
+fi
 for arg in "$@"; do
   if [ "$arg" = "push" ]; then
     : > "$PADO_PUSH_MARKER"
@@ -619,13 +730,18 @@ for rewrite in insteadOf pushInsteadOf; do
   check_approval 3 "chained $rewrite refused before push"
 done
 
-# 20. Candidate-path enumeration errors stop before any remote write.
+# 20. Index and candidate enumeration errors stop before any remote write.
 ENUM_BIN="$ROOT/enum-bin"
 mkdir -p "$ENUM_BIN"
 cat > "$ENUM_BIN/git" <<'STUB'
 #!/bin/bash
 for arg in "$@"; do
+  if [ "$arg" = push ] && [ -n "${PADO_PUSH_MARKER:-}" ]; then
+    : > "$PADO_PUSH_MARKER"
+    exit 0
+  fi
   if [ "$arg" = "$PADO_FAIL_GIT_SUBCOMMAND" ]; then
+    if [ "$arg" = -s ]; then "$PADO_REAL_GIT" "$@"; fi
     exit 9
   fi
 done
@@ -638,18 +754,19 @@ FILES_BARE="$ROOT/files-enum-remote.git"
 init_committed_repo "$FILES_SRC"
 git init -q --bare "$FILES_BARE"
 git -C "$FILES_SRC" remote add origin "$FILES_BARE"
-PADO_FAIL_GIT_SUBCOMMAND="ls-files" \
-PADO_REAL_GIT="$REAL_GIT" \
-PATH="$ENUM_BIN:$PATH" \
-PADO_TEST_APPROVED_REMOTE=1 \
-  bash "$MIRROR" "$FILES_SRC" origin >/dev/null
-rc=$?
-files_enum_refs=$(git -C "$FILES_BARE" for-each-ref | wc -l | tr -d ' ')
-if [ "$rc" = 1 ] && [ "$files_enum_refs" = 0 ]; then
-  ok "candidate-path enumeration error stopped before remote writes"
-else
-  bad "candidate-path enumeration error failed open"
-fi
+for stage in -s update-index --cached; do
+  PADO_FAIL_GIT_SUBCOMMAND="$stage" PADO_REAL_GIT="$REAL_GIT" PATH="$ENUM_BIN:$PATH" \
+  PADO_LOG="$ROOT/enum-$stage.log" PADO_PUSH_MARKER="$ROOT/push-$stage" PADO_TEST_APPROVED_REMOTE=1 \
+    bash "$MIRROR" "$FILES_SRC" origin >/dev/null
+  rc=$?
+  files_enum_refs=$(git -C "$FILES_BARE" for-each-ref | wc -l | tr -d ' ')
+  if [ "$rc" = 1 ] && [ "$files_enum_refs" = 0 ] && [ ! -e "$ROOT/push-$stage" ] \
+      && grep -q 'ERROR:' "$ROOT/enum-$stage.log"; then
+    ok "index or candidate failure ($stage) logged before remote writes"
+  else
+    bad "index or candidate failure ($stage) mishandled"
+  fi
+done
 
 # 21. Snapshot-tree enumeration errors stop before any remote write.
 TREE_SRC="$ROOT/tree-enum-src"
@@ -857,6 +974,144 @@ if [ "$rc" = 0 ] && [ -n "$multi_one_ref" ] && [ -n "$multi_two_ref" ]; then
   fi
 else
   bad "multiple validated push URLs were not preserved"
+fi
+
+# 25a. Pause the older run after probe cleanup, just before its snapshot push.
+LEASE_BIN="$WORK/lease-bin"
+LEASE_SRC="$ROOT/lease-src"
+LEASE_BARE="$ROOT/lease.git"
+init_committed_repo "$LEASE_SRC"
+git init -q --bare "$LEASE_BARE" || exit 1
+git -C "$LEASE_SRC" remote add origin "$LEASE_BARE" || exit 1
+mkdir "$LEASE_BIN" || exit 1
+cat > "$LEASE_BIN/git" <<'STUB'
+#!/bin/bash
+case "$3" in
+  push)
+    : > "$PADO_SYNC/push"
+    case "${!#}" in
+      *:refs/pado-wip/_probe/*) ;;
+      *:refs/pado-wip/*)
+        : > "$PADO_SYNC/snapshot"
+        if [ "$PADO_MODE" = pause ]; then
+          while [ ! -e "$PADO_SYNC/resume" ]; do
+            [ "$SECONDS" -lt 60 ] || exit 9
+            sleep 0.05
+          done
+          : > "$PADO_SYNC/resumed"
+        fi
+        ;;
+    esac
+    ;;
+  ls-files)
+    if [ "$4" = -s ]; then
+      case "$PADO_MODE" in
+        branch) "$PADO_REAL_GIT" -C "$2" checkout -qb other || exit 9 ;;
+        head) "$PADO_REAL_GIT" -C "$2" commit -qm advance --allow-empty || exit 9 ;;
+      esac
+    fi
+    ;;
+  ls-remote)
+    if [ "$4" != --get-url ] && [ "$PADO_MODE" = lookup ] && [ "${2##*/}" = outbound.git ]; then
+      for arg in "$@"; do
+        if [ "$arg" = "$PADO_FAIL_URL" ]; then
+          "$PADO_REAL_GIT" "$@"
+          : > "$PADO_SYNC/failed"
+          exit 9
+        fi
+      done
+    fi
+    ;;
+esac
+exec "$PADO_REAL_GIT" "$@"
+STUB
+chmod +x "$LEASE_BIN/git" || exit 1
+
+lease_mirror() {
+  PADO_MODE="$1" PADO_SYNC="$sync_dir" PADO_LOG="$sync_dir/log" PADO_FAIL_URL="$MULTI_TWO" \
+  PADO_REAL_GIT="$REAL_GIT" PATH="$LEASE_BIN:$PATH" PADO_TEST_APPROVED_REMOTE=1 \
+    bash "$MIRROR" "$2" origin
+}
+
+overlap() (
+  sync_dir="$WORK/$1"
+  mkdir "$sync_dir" || exit 1
+  printf 'older %s\n' "$1" > "$LEASE_SRC/tracked.txt"
+  lease_mirror pause "$LEASE_SRC" > "$sync_dir/older" &
+  older_pid=$!
+  trap ': > "$sync_dir/resume"; wait "$older_pid"' EXIT
+  deadline=$((SECONDS + 60))
+  while [ ! -e "$sync_dir/snapshot" ]; do
+    [ "$SECONDS" -lt "$deadline" ] && kill -0 "$older_pid" 2>/dev/null || exit 1
+    sleep 0.05
+  done
+  printf 'newer %s\n' "$1" > "$LEASE_SRC/tracked.txt"
+  newer=$(PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$LEASE_SRC" origin) || exit 1
+  : > "$sync_dir/resume"
+  wait "$older_pid"
+  older_rc=$?
+  trap - EXIT
+  [ "$older_rc" = 1 ] && [ -e "$sync_dir/resumed" ] && [ ! -s "$sync_dir/older" ] \
+    && [ "$(git -C "$LEASE_BARE" rev-parse "$WIP_REF")" = "$newer" ] \
+    && [ "$(git -C "$LEASE_BARE" show "$newer:tracked.txt")" = "newer $1" ] \
+    && [ "$(probe_ref_count "$LEASE_BARE")" = 0 ]
+)
+
+for state in missing existing; do
+  if overlap "$state"; then
+    ok "older run could not overwrite the newer snapshot ($state ref)"
+  else
+    bad "overlapping snapshots mishandled ($state ref)"
+  fi
+done
+
+# 25b. Change only the branch, then only its commit, during collection.
+for mode in branch head; do
+  sync_dir="$WORK/$mode"
+  mkdir "$sync_dir" || exit 1
+  before_refs=$(git -C "$LEASE_BARE" for-each-ref) || exit 1
+  before_head=$(git -C "$LEASE_SRC" rev-parse HEAD) || exit 1
+  lease_mirror "$mode" "$LEASE_SRC" >/dev/null
+  rc=$?
+  after_head=$(git -C "$LEASE_SRC" rev-parse HEAD) || exit 1
+  if [ "$rc" = 1 ] && [ ! -e "$sync_dir/snapshot" ] && grep -q 'ERROR:' "$sync_dir/log" \
+      && [ "$(git -C "$LEASE_SRC" symbolic-ref --short HEAD)" = other ] \
+      && { [ "$mode" != branch ] || [ "$before_head" = "$after_head" ]; } \
+      && { [ "$mode" != head ] || [ "$before_head" != "$after_head" ]; } \
+      && [ "$(git -C "$LEASE_BARE" for-each-ref)" = "$before_refs" ] \
+      && [ "$(probe_ref_count "$LEASE_BARE")" = 0 ]; then
+    ok "source $mode change stopped before snapshot push"
+  else
+    bad "source $mode change mishandled (exit $rc)"
+  fi
+done
+
+# 25c. Fail the second lookup even after returning valid output.
+sync_dir="$WORK/lookup"
+mkdir "$sync_dir" || exit 1
+lease_mirror lookup "$MULTI_SRC" >/dev/null
+rc=$?
+if [ "$rc" = 3 ] && [ -e "$sync_dir/failed" ] && [ ! -e "$sync_dir/push" ] \
+    && grep -q 'PRECONDITION FAIL-CLOSED' "$sync_dir/log"; then
+  ok "failed snapshot lookup stopped before any push"
+else
+  bad "failed snapshot lookup mishandled (exit $rc)"
+fi
+
+# 25d. Only the first destination has an exact match.
+suffix_ref="refs/heads/$multi_two_ref"
+git -C "$MULTI_TWO" update-ref "$suffix_ref" "$multi_two_sha" || exit 1
+git -C "$MULTI_TWO" update-ref -d "$multi_two_ref" || exit 1
+printf 'next\n' > "$MULTI_SRC/tracked.txt"
+if next_sha=$(PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$MULTI_SRC" origin) \
+    && [ "$next_sha" != "$multi_two_sha" ] \
+    && [ "$(git -C "$MULTI_ONE" show-ref --verify --hash "$multi_one_ref")" = "$next_sha" ] \
+    && [ "$(git -C "$MULTI_TWO" show-ref --verify --hash "$multi_two_ref")" = "$next_sha" ] \
+    && [ "$(git -C "$MULTI_TWO" show-ref --verify --hash "$suffix_ref")" = "$multi_two_sha" ] \
+    && [ "$(probe_ref_count "$MULTI_ONE")" = 0 ] && [ "$(probe_ref_count "$MULTI_TWO")" = 0 ]; then
+  ok "suffix-only match ignored when creating the second snapshot ref"
+else
+  bad "per-destination snapshot ref matching failed"
 fi
 
 # 26. Log is private even when the caller supplies its path.

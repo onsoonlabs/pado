@@ -10,7 +10,9 @@ stash. It is an early, manually invoked proof—not an installable Pado product.
 - GitHub push destinations only. Every effective `pushurl` must be confirmed
   private and writable through the GitHub API and explicitly approved in the
   source repository's `pado.approvedRemote` configuration.
-- Modified, staged, and untracked files are included; `.gitignore` is honored.
+- Snapshots use working tree contents for modified, staged, and untracked files.
+  Ignored files staged with `git add -f` are included. Ignored files removed
+  from the index with `git rm --cached` are excluded.
 - Restore is a manual fetch and checkout into an empty repository or disposable
   worktree.
 
@@ -45,8 +47,10 @@ The successful snapshot is stored at:
 refs/pado-wip/<host>/<branch>
 ```
 
-Each invocation replaces that ref. Ordinary branch listings and clones do not
-fetch it automatically.
+Each run replaces that ref only if it still has the value observed before
+file collection. If an overlapping run updates it first, the stale push fails
+and you can rerun the mirror. Ordinary branch listings and clones do not fetch
+it automatically.
 
 ## Use
 
@@ -86,7 +90,7 @@ git checkout FETCH_HEAD
 ```
 
 Git preserves file contents and executable bits. It does not preserve mtimes,
-extended attributes, ACLs, or ignored files.
+extended attributes, ACLs, or untracked ignored files.
 
 ## Offline proof
 
