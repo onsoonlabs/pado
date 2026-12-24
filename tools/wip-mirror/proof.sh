@@ -402,6 +402,75 @@ else
   bad "snapshot continued after probe cleanup failure"
 fi
 
+REJECT_SRC="$ROOT/reject-src"
+REJECT_BARE="$ROOT/reject.git"
+FIRST_BARE="$ROOT/first.git"
+REJECT_LOG="$ROOT/reject.log"
+init_committed_repo "$REJECT_SRC"
+git init -q --bare "$REJECT_BARE"
+git init -q --bare "$FIRST_BARE"
+git -C "$REJECT_BARE" config receive.hideRefs refs/pado-wip/_probe/
+git -C "$REJECT_SRC" remote add origin "$REJECT_BARE"
+
+probe_rejected() {
+  : > "$REJECT_LOG"
+  PADO_LOG="$REJECT_LOG" PADO_TEST_APPROVED_REMOTE=1 \
+    "$1" "$MIRROR" "$REJECT_SRC" origin >/dev/null 2>"$ROOT/reject.err"
+  [ "$?" = 3 ] && ! grep -q 'unbound variable' "$ROOT/reject.err" \
+    && grep -q 'write probe failed' "$REJECT_LOG" \
+    && [ -z "$(snapshot_ref "$REJECT_BARE")" ] \
+    && [ -z "$(snapshot_ref "$FIRST_BARE")" ]
+}
+
+for shell in bash /bin/bash; do
+  command -v "$shell" >/dev/null || continue
+  if probe_rejected "$shell"; then
+    ok "first probe rejection stopped safely ($shell)"
+  else
+    bad "first probe rejection mishandled ($shell)"
+  fi
+done
+
+git -C "$REJECT_SRC" remote set-url --add --push origin "$FIRST_BARE"
+git -C "$REJECT_SRC" remote set-url --add --push origin "$REJECT_BARE"
+if probe_rejected bash && [ "$(probe_ref_count "$FIRST_BARE")" = 0 ] \
+    && ! grep -q 'probe cleanup failed' "$REJECT_LOG"; then
+  ok "second probe rejection removed the first probe"
+else
+  bad "second probe rejection mishandled"
+fi
+
+cp "$CLEANUP_BARE/hooks/update" "$FIRST_BARE/hooks/update" || exit 1
+if probe_rejected bash && [ "$(probe_ref_count "$FIRST_BARE")" = 1 ] \
+    && grep -q 'probe cleanup failed' "$REJECT_LOG"; then
+  ok "second probe rejection logged failed cleanup"
+else
+  bad "second probe rejection missed failed cleanup"
+fi
+
+# Return one valid destination before failing the lookup.
+LOOKUP_BIN="$ROOT/lookup-bin"
+mkdir "$LOOKUP_BIN" || exit 1
+cat > "$LOOKUP_BIN/git" <<'STUB'
+#!/bin/bash
+if [ "$3" = remote ] && [ "$4" = get-url ]; then
+  printf '%s\n' "$PADO_FIRST_URL"
+  exit 9
+fi
+exec "$PADO_PUSH_STUB" "$@"
+STUB
+chmod +x "$LOOKUP_BIN/git" || exit 1
+PADO_REAL_GIT="$REAL_GIT" PADO_PUSH_STUB="$ROOT/bin/git" \
+PADO_PUSH_MARKER="$ROOT/lookup-push" PADO_FIRST_URL="$FIRST_BARE" \
+PADO_LOG="$ROOT/lookup.log" PADO_TEST_APPROVED_REMOTE=1 PATH="$LOOKUP_BIN:$PATH" \
+  bash "$MIRROR" "$REJECT_SRC" origin >/dev/null
+if [ "$?" = 1 ] && [ ! -e "$ROOT/lookup-push" ] \
+    && grep -q 'ERROR:' "$ROOT/lookup.log"; then
+  ok "partial push URL lookup failed before any push"
+else
+  bad "partial push URL lookup mishandled"
+fi
+
 # 19. GH_HOST cannot redirect the safety lookup away from github.com.
 HOST_SRC="$ROOT/host-src"
 init_committed_repo "$HOST_SRC"
