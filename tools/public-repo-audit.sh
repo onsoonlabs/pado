@@ -156,7 +156,7 @@ while IFS= read -r object_id; do
       while IFS= read -r -d '' entry; do
         path=${entry#*$'\t'}
         case "$path" in
-          PLANS/*|RESEARCH/*|.pado-local/*|tools/wip-mirror/run/*|*.log|*.pem|*.key|*.p12|*.mobileprovision|*.xcresult|*/.DS_Store|.DS_Store|.env|.env.*|*/.env|*/.env.*)
+          PLANS/*|RESEARCH/*|.pado-local/*|tools/wip-mirror/run/*|*.log|*.pem|*.key|*.p12|*.mobileprovision|*.xcresult|*.xcresult/*|*/.DS_Store|.DS_Store|.env|.env.*|*/.env|*/.env.*)
             fail_path_once "$object_id"
             ;;
         esac
