@@ -96,6 +96,33 @@ else
   bad "reachable-object enumeration failure fixture did not execute"
 fi
 
+# Email extraction errors must fail closed even after partial output.
+EMAIL_BIN="$ROOT/email-bin"
+EMAIL_MARKER="$ROOT/email-grep-failed"
+mkdir -p "$EMAIL_BIN"
+cat > "$EMAIL_BIN/grep" <<'STUB'
+#!/bin/bash
+for arg in "$@"; do
+  if [ "$arg" = "-Eo" ]; then
+    : > "$PADO_EMAIL_MARKER"
+    printf '%s\n' 'test@users.noreply.github.com'
+    exit 2
+  fi
+done
+exec "$PADO_REAL_GREP" "$@"
+STUB
+chmod +x "$EMAIL_BIN/grep"
+PADO_REAL_GREP="$(command -v grep)" PADO_EMAIL_MARKER="$EMAIL_MARKER" \
+  PATH="$EMAIL_BIN:$PATH" bash "$AUDIT" "$BASE_REPO" > "$ROOT/result.log" 2>&1
+audit_rc=$?
+grep -Fq 'PUBLIC-AUDIT PASS' "$ROOT/result.log"
+pass_rc=$?
+if [ -e "$EMAIL_MARKER" ] && [ "$audit_rc" = 1 ] && [ "$pass_rc" = 1 ]; then
+  ok "email extraction error failed closed"
+else
+  bad "email extraction error did not fail closed"
+fi
+
 # GitHub's current PR merge commit may carry the intentionally public account
 # email as author. Only the exact event SHA may receive that narrow allowance.
 MERGE_REPO=$(clone_fixture pr-merge)
