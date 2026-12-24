@@ -40,8 +40,9 @@ The script stops before sending a snapshot unless all of these checks pass:
 The pattern-based secret gate is a secondary defense and cannot recognize every
 secret. Each file is scanned as stored and again without its NUL bytes, which
 covers the usual patterns in UTF-16 and UTF-32 text. That pass can miss a key
-that directly follows a non-Latin character. Compressed, encrypted or
-otherwise encoded data is not decoded. Files with text, line ending, ident or
+that directly follows a non-Latin character. It can also miss a short
+non-Latin password, such as four Korean characters, in a UTF-16 file.
+Compressed, encrypted or otherwise encoded data is not decoded. Files with text, line ending, ident or
 encoding attributes are read a second time by path. Keep the worktree still
 while the mirror runs: if a parent directory is replaced with a symlink in
 between, the snapshot can contain the file the link leads to. Explicit destination approval remains required. Logs omit destination
@@ -150,6 +151,32 @@ hint for sensitive names, credential patterns, email addresses and URLs.
 | 3 | Ref lookup, write probe or cleanup failed | Check Git authentication and permission to read, create and delete custom refs. Inspect leftover probes before removing them. |
 | 4 | Secret gate blocked a filename, content pattern, filter or LFS pointer | Review candidates locally and exclude blocked data. Back up external payloads separately. |
 | 5 | Nested repository contents omitted | Locate the repositories below and mirror each separately. |
+
+### Repositories with `.env` files
+
+One `.env` file, `.env.*` file or file inside an `.env/` folder stops the
+whole mirror, at any depth. This includes harmless examples such as
+`.env.example`. It applies to tracked files and to untracked files that are
+not ignored. Nothing is sent, the exit code is `4`, and stderr shows:
+
+```text
+SECRET GATE: snapshot blocked; reason=sensitive-filename (path and value not recorded). Review and exclude blocked data before retrying.
+```
+
+Other sensitive names, such as `*.pem`, give the same message. List the
+`.env` matches from the repository root:
+
+```sh
+git -c core.quotePath=false ls-files --cached --others --exclude-standard |
+  grep -E '(^|/)\.env(\.|/|$)'
+```
+
+Untracked files that Git ignores are left out and do not stop the mirror.
+There is no exception for example files. A tracked `.env.example` keeps
+stopping the mirror until it is renamed, for example to `env.example`, or
+removed from the index and ignored.
+
+### Partial pushes
 
 Snapshot pushes stop at the first failure. For example, `destination 2
 (1/2 updated)` means the first push stands and the second failed. A push
