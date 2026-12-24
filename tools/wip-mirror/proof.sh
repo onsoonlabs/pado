@@ -414,6 +414,66 @@ else
   bad "GH_HOST redirected or bypassed the GitHub safety lookup"
 fi
 
+# Exercise repository approvals and outbound URL resolution offline.
+APP_SRC="$ROOT/approval-src"
+APP_TREE="$ROOT/approval-tree"
+APP_GLOBAL="$ROOT/approval-global"
+APP_URL="https://github.com/example/private.git"
+APP_SSH_BASE="git@github.com:"
+APP_SSH="${APP_SSH_BASE}example/private.git"
+init_committed_repo "$APP_SRC"
+git -C "$APP_SRC" remote add origin "$APP_URL" || exit 1
+git -C "$APP_SRC" worktree add -q --detach "$APP_TREE" || exit 1
+
+check_approval() {
+  local marker="$ROOT/approval-push" log="$ROOT/approval-log" rc
+  rm -f "$marker" "$log"
+  PADO_REAL_GIT="$REAL_GIT" PADO_PUSH_MARKER="$marker" PADO_LOG="$log" \
+  GIT_CONFIG_GLOBAL="$APP_GLOBAL" PATH="${APP_BIN:+$APP_BIN:}$ROOT/bin:$PATH" \
+    bash "$MIRROR" "$APP_TREE" origin >/dev/null
+  rc=$?
+  if [ "$rc" = "$1" ] && {
+    [ "$rc" = 0 ] && [ -e "$marker" ] ||
+    { [ "$rc" = 3 ] && [ ! -e "$marker" ] && grep -qF "${3:-PRECONDITION FAIL-CLOSED}" "$log"; }
+  }; then
+    ok "$2"
+  else
+    bad "$2"
+  fi
+}
+
+git config --file "$APP_GLOBAL" pado.approvedRemote "$APP_URL" || exit 1
+check_approval 3 "global approval ignored" "no local approval"
+: > "$APP_GLOBAL"
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=pado.approvedRemote GIT_CONFIG_VALUE_0="$APP_URL" \
+  check_approval 3 "environment approval ignored" "no local approval"
+git -C "$APP_SRC" config pado.approvedRemote $'other\n'"$APP_URL" || exit 1
+check_approval 3 "partial multiline approval refused"
+git -C "$APP_SRC" config --add pado.approvedRemote "$APP_URL" || exit 1
+check_approval 0 "linked worktree uses exact repository approval"
+
+# Fail after producing valid approval data.
+mkdir "$ROOT/approval-bin" || exit 1
+cat > "$ROOT/approval-bin/git" <<'STUB'
+#!/bin/bash
+case " $* " in
+  *" config "*" pado.approvedRemote "*) "$PADO_REAL_GIT" "$@"; exit 9 ;;
+esac
+exec "$PADO_PUSH_STUB" "$@"
+STUB
+chmod +x "$ROOT/approval-bin/git" || exit 1
+APP_BIN="$ROOT/approval-bin" PADO_PUSH_STUB="$ROOT/bin/git" \
+  check_approval 3 "approval query error refused" "approval lookup failed"
+
+git -C "$APP_SRC" config --replace-all pado.approvedRemote "$APP_SSH" || exit 1
+for rewrite in insteadOf pushInsteadOf; do
+  : > "$APP_GLOBAL"
+  git config --file "$APP_GLOBAL" "url.$APP_SSH_BASE.$rewrite" https://github.com/ || exit 1
+  check_approval 0 "stable $rewrite destination accepted"
+  git config --file "$APP_GLOBAL" "url.ssh://git@github.com/.$rewrite" git@github.com: || exit 1
+  check_approval 3 "chained $rewrite refused before push"
+done
+
 # 20. Candidate-path enumeration errors stop before any remote write.
 ENUM_BIN="$ROOT/enum-bin"
 mkdir -p "$ENUM_BIN"

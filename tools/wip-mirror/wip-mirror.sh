@@ -96,8 +96,21 @@ is_harness_remote() {
 }
 
 is_explicitly_approved() {
-  git -C "$REPO" config --get-all pado.approvedRemote 2>/dev/null \
-    | grep -qxF -- "$1"
+  local value matched=1
+  local -a statuses
+  # Drain all values so a late config error cannot be mistaken for approval.
+  git -C "$REPO" config --local --null --get-all pado.approvedRemote 2>/dev/null | (
+    while IFS= read -r -d '' value; do
+      [ "$value" = "$1" ] && matched=0
+    done
+    exit "$matched"
+  )
+  statuses=("${PIPESTATUS[@]}")
+  case "${statuses[0]}" in
+    0) return "${statuses[1]}" ;;
+    1) stop "no local approval configured; no snapshot push" ;;
+    *) stop "local approval lookup failed; no snapshot push" ;;
+  esac
 }
 
 for push_url in "${PUSH_URLS[@]}"; do
@@ -263,6 +276,23 @@ if ! printf '%s\n%s\n' "$PROBE_COMMIT" "$SNAPSHOT_COMMIT" \
   exit 1
 fi
 git -C "$OUTBOUND_REPO" index-pack --stdin < "$OUTBOUND_PACK" >/dev/null || exit 1
+
+# Compare complete output, including trailing newlines, before any probe.
+check_resolution() {
+  git -C "$OUTBOUND_REPO" "$@" > "$TMP_WORK/resolved" 2>/dev/null &&
+    printf '%s\n' "$push_url" | cmp -s - "$TMP_WORK/resolved"
+}
+
+probe_remote="pado-check-$$-$RANDOM"
+# Some Git versions require a local remote entry before accepting a -c URL.
+git -C "$OUTBOUND_REPO" config --local "remote.$probe_remote.skipDefaultUpdate" true 2>/dev/null \
+  || stop "could not prepare outbound URL check; no snapshot push"
+for push_url in "${PUSH_URLS[@]}"; do
+  check_resolution -c "remote.$probe_remote.url=$push_url" remote get-url --push --all "$probe_remote" \
+    || stop "outbound push URL could not be confirmed; no snapshot push"
+  check_resolution ls-remote --get-url "$push_url" \
+    || stop "outbound fetch URL could not be confirmed; no snapshot push"
+done
 
 push_exact() {
   destination=$1
