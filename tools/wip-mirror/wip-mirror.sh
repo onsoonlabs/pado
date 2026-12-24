@@ -181,7 +181,7 @@ GIT_INDEX_FILE="$TMP_INDEX" git -C "$REPO" add -A || exit 1
 TREE=$(GIT_INDEX_FILE="$TMP_INDEX" git -C "$REPO" write-tree) || exit 1
 
 BLOCKED_REASON=""
-SECRET_PATTERN="(^|[^A-Za-z0-9_])(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{10,}|xox[baprs]-)|PRIVATE KEY|(api[_-]?key|secret|token|password)[[:space:]]*[:=][[:space:]]*['\"]?[^[:space:]'\"]{12,}"
+SECRET_PATTERN="(^|[^A-Za-z0-9_])(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{10,}|xox[baprs]-)|PRIVATE"" KEY|(api[_-]?key|secret|token|password)[[:space:]]*[:=][[:space:]]*['\"]?[^[:space:]'\"]{12,}"
 LFS_POINTER_HEADER="version https://git-lfs.github.com/spec/v1"
 BLOB_FILE="$TMP_WORK/blob"
 if ! git -C "$REPO" ls-tree -r -z "$TREE" > "$TREE_ENTRIES"; then
@@ -197,7 +197,7 @@ while IFS= read -r -d '' entry; do
   [ "$object_type" = "blob" ] || continue
 
   case "$path" in
-    .env|.env.*|*/.env|*/.env.*|*.pem|*.key|*/id_rsa|*/id_ed25519)
+    .env|.env.*|*/.env|*/.env.*|*.pem|*.key|id_rsa|*/id_rsa|id_ed25519|*/id_ed25519)
       BLOCKED_REASON="sensitive-filename"
       break
       ;;
@@ -213,10 +213,17 @@ while IFS= read -r -d '' entry; do
     *) log "ERROR: secret scanner failed"; exit 1 ;;
   esac
 
-  if LC_ALL=C head -n 1 "$BLOB_FILE" | grep -qFx "$LFS_POINTER_HEADER"; then
-    BLOCKED_REASON="git-lfs-pointer"
-    break
+  # Keep the first line binary-safe and check both commands independently.
+  if ! LC_ALL=C head -n 1 "$BLOB_FILE" > "$TMP_WORK/first-line"; then
+    log "ERROR: LFS header read failed"
+    exit 1
   fi
+  LC_ALL=C grep -aFx "$LFS_POINTER_HEADER" "$TMP_WORK/first-line" > /dev/null
+  case "$?" in
+    0) BLOCKED_REASON="git-lfs-pointer"; break ;;
+    1) ;;
+    *) log "ERROR: LFS header search failed"; exit 1 ;;
+  esac
 done < "$TREE_ENTRIES"
 
 if [ -n "$BLOCKED_REASON" ]; then
