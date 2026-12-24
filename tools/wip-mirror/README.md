@@ -47,8 +47,10 @@ The successful snapshot is stored at:
 refs/pado-wip/<host>/<branch>
 ```
 
-Each invocation replaces that ref. Ordinary branch listings and clones do not
-fetch it automatically.
+Each run replaces that ref only if it still has the value observed before
+file collection. If an overlapping run updates it first, the stale push fails
+and you can rerun the mirror. Ordinary branch listings and clones do not fetch
+it automatically.
 
 ## Use
 

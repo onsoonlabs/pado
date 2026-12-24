@@ -502,6 +502,10 @@ chmod +x "$GH_STUB" || exit 1
 REAL_GIT=$(command -v git) || exit 1
 cat > "$ROOT/bin/git" <<'STUB'
 #!/bin/bash
+# Simulate an empty GitHub remote, keeping real URL resolution.
+if [ "$3" = ls-remote ] && [ "$4" != --get-url ]; then
+  exit 0
+fi
 for arg in "$@"; do
   if [ "$arg" = "push" ]; then
     : > "$PADO_PUSH_MARKER"
@@ -970,6 +974,144 @@ if [ "$rc" = 0 ] && [ -n "$multi_one_ref" ] && [ -n "$multi_two_ref" ]; then
   fi
 else
   bad "multiple validated push URLs were not preserved"
+fi
+
+# 25a. Pause the older run after probe cleanup, just before its snapshot push.
+LEASE_BIN="$WORK/lease-bin"
+LEASE_SRC="$ROOT/lease-src"
+LEASE_BARE="$ROOT/lease.git"
+init_committed_repo "$LEASE_SRC"
+git init -q --bare "$LEASE_BARE" || exit 1
+git -C "$LEASE_SRC" remote add origin "$LEASE_BARE" || exit 1
+mkdir "$LEASE_BIN" || exit 1
+cat > "$LEASE_BIN/git" <<'STUB'
+#!/bin/bash
+case "$3" in
+  push)
+    : > "$PADO_SYNC/push"
+    case "${!#}" in
+      *:refs/pado-wip/_probe/*) ;;
+      *:refs/pado-wip/*)
+        : > "$PADO_SYNC/snapshot"
+        if [ "$PADO_MODE" = pause ]; then
+          while [ ! -e "$PADO_SYNC/resume" ]; do
+            [ "$SECONDS" -lt 60 ] || exit 9
+            sleep 0.05
+          done
+          : > "$PADO_SYNC/resumed"
+        fi
+        ;;
+    esac
+    ;;
+  ls-files)
+    if [ "$4" = -s ]; then
+      case "$PADO_MODE" in
+        branch) "$PADO_REAL_GIT" -C "$2" checkout -qb other || exit 9 ;;
+        head) "$PADO_REAL_GIT" -C "$2" commit -qm advance --allow-empty || exit 9 ;;
+      esac
+    fi
+    ;;
+  ls-remote)
+    if [ "$4" != --get-url ] && [ "$PADO_MODE" = lookup ] && [ "${2##*/}" = outbound.git ]; then
+      for arg in "$@"; do
+        if [ "$arg" = "$PADO_FAIL_URL" ]; then
+          "$PADO_REAL_GIT" "$@"
+          : > "$PADO_SYNC/failed"
+          exit 9
+        fi
+      done
+    fi
+    ;;
+esac
+exec "$PADO_REAL_GIT" "$@"
+STUB
+chmod +x "$LEASE_BIN/git" || exit 1
+
+lease_mirror() {
+  PADO_MODE="$1" PADO_SYNC="$sync_dir" PADO_LOG="$sync_dir/log" PADO_FAIL_URL="$MULTI_TWO" \
+  PADO_REAL_GIT="$REAL_GIT" PATH="$LEASE_BIN:$PATH" PADO_TEST_APPROVED_REMOTE=1 \
+    bash "$MIRROR" "$2" origin
+}
+
+overlap() (
+  sync_dir="$WORK/$1"
+  mkdir "$sync_dir" || exit 1
+  printf 'older %s\n' "$1" > "$LEASE_SRC/tracked.txt"
+  lease_mirror pause "$LEASE_SRC" > "$sync_dir/older" &
+  older_pid=$!
+  trap ': > "$sync_dir/resume"; wait "$older_pid"' EXIT
+  deadline=$((SECONDS + 60))
+  while [ ! -e "$sync_dir/snapshot" ]; do
+    [ "$SECONDS" -lt "$deadline" ] && kill -0 "$older_pid" 2>/dev/null || exit 1
+    sleep 0.05
+  done
+  printf 'newer %s\n' "$1" > "$LEASE_SRC/tracked.txt"
+  newer=$(PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$LEASE_SRC" origin) || exit 1
+  : > "$sync_dir/resume"
+  wait "$older_pid"
+  older_rc=$?
+  trap - EXIT
+  [ "$older_rc" = 1 ] && [ -e "$sync_dir/resumed" ] && [ ! -s "$sync_dir/older" ] \
+    && [ "$(git -C "$LEASE_BARE" rev-parse "$WIP_REF")" = "$newer" ] \
+    && [ "$(git -C "$LEASE_BARE" show "$newer:tracked.txt")" = "newer $1" ] \
+    && [ "$(probe_ref_count "$LEASE_BARE")" = 0 ]
+)
+
+for state in missing existing; do
+  if overlap "$state"; then
+    ok "older run could not overwrite the newer snapshot ($state ref)"
+  else
+    bad "overlapping snapshots mishandled ($state ref)"
+  fi
+done
+
+# 25b. Change only the branch, then only its commit, during collection.
+for mode in branch head; do
+  sync_dir="$WORK/$mode"
+  mkdir "$sync_dir" || exit 1
+  before_refs=$(git -C "$LEASE_BARE" for-each-ref) || exit 1
+  before_head=$(git -C "$LEASE_SRC" rev-parse HEAD) || exit 1
+  lease_mirror "$mode" "$LEASE_SRC" >/dev/null
+  rc=$?
+  after_head=$(git -C "$LEASE_SRC" rev-parse HEAD) || exit 1
+  if [ "$rc" = 1 ] && [ ! -e "$sync_dir/snapshot" ] && grep -q 'ERROR:' "$sync_dir/log" \
+      && [ "$(git -C "$LEASE_SRC" symbolic-ref --short HEAD)" = other ] \
+      && { [ "$mode" != branch ] || [ "$before_head" = "$after_head" ]; } \
+      && { [ "$mode" != head ] || [ "$before_head" != "$after_head" ]; } \
+      && [ "$(git -C "$LEASE_BARE" for-each-ref)" = "$before_refs" ] \
+      && [ "$(probe_ref_count "$LEASE_BARE")" = 0 ]; then
+    ok "source $mode change stopped before snapshot push"
+  else
+    bad "source $mode change mishandled (exit $rc)"
+  fi
+done
+
+# 25c. Fail the second lookup even after returning valid output.
+sync_dir="$WORK/lookup"
+mkdir "$sync_dir" || exit 1
+lease_mirror lookup "$MULTI_SRC" >/dev/null
+rc=$?
+if [ "$rc" = 3 ] && [ -e "$sync_dir/failed" ] && [ ! -e "$sync_dir/push" ] \
+    && grep -q 'PRECONDITION FAIL-CLOSED' "$sync_dir/log"; then
+  ok "failed snapshot lookup stopped before any push"
+else
+  bad "failed snapshot lookup mishandled (exit $rc)"
+fi
+
+# 25d. Only the first destination has an exact match.
+suffix_ref="refs/heads/$multi_two_ref"
+git -C "$MULTI_TWO" update-ref "$suffix_ref" "$multi_two_sha" || exit 1
+git -C "$MULTI_TWO" update-ref -d "$multi_two_ref" || exit 1
+printf 'next\n' > "$MULTI_SRC/tracked.txt"
+if next_sha=$(PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$MULTI_SRC" origin) \
+    && [ "$next_sha" != "$multi_two_sha" ] \
+    && [ "$(git -C "$MULTI_ONE" show-ref --verify --hash "$multi_one_ref")" = "$next_sha" ] \
+    && [ "$(git -C "$MULTI_TWO" show-ref --verify --hash "$multi_two_ref")" = "$next_sha" ] \
+    && [ "$(git -C "$MULTI_TWO" show-ref --verify --hash "$suffix_ref")" = "$multi_two_sha" ] \
+    && [ "$(probe_ref_count "$MULTI_ONE")" = 0 ] && [ "$(probe_ref_count "$MULTI_TWO")" = 0 ]; then
+  ok "suffix-only match ignored when creating the second snapshot ref"
+else
+  bad "per-destination snapshot ref matching failed"
 fi
 
 # 26. Log is private even when the caller supplies its path.

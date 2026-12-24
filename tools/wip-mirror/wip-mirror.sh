@@ -156,6 +156,65 @@ FILTER_PATHS="$TMP_WORK/filter-paths"
 TREE_ENTRIES="$TMP_WORK/tree-entries"
 trap 'rm -rf -- "$TMP_WORK"' EXIT
 
+read_source_head() {
+  current_head=$(git -C "$REPO" rev-parse --verify HEAD 2>/dev/null) || current_head="unborn"
+  current_branch=$(git -C "$REPO" symbolic-ref --quiet --short HEAD 2>/dev/null) || current_branch=""
+}
+
+HOST=$(hostname -s 2>/dev/null || printf 'host')
+HOST=$(printf '%s' "$HOST" | tr -c 'A-Za-z0-9._-' '-')
+[ -n "$HOST" ] || HOST="host"
+
+read_source_head
+HEAD_SHA=$current_head
+BRANCH=$current_branch
+if [ -n "$BRANCH" ]; then
+  branch=$BRANCH
+elif [ "$HEAD_SHA" = unborn ]; then
+  branch="unborn"
+else
+  branch="detached-${HEAD_SHA:0:12}"
+fi
+WIP_REF="refs/pado-wip/$HOST/$branch"
+git check-ref-format "$WIP_REF" >/dev/null 2>&1 \
+  || stop "derived mirror ref is invalid; snapshot was not pushed"
+
+OUTBOUND_REPO="$TMP_WORK/outbound.git"
+OUTBOUND_PACK="$TMP_WORK/outbound.pack"
+git init -q --bare --template= "$OUTBOUND_REPO" || exit 1
+
+# Compare complete output, including trailing newlines, before contacting Git remotes.
+check_resolution() {
+  git -C "$OUTBOUND_REPO" "$@" > "$TMP_WORK/resolved" 2>/dev/null &&
+    printf '%s\n' "$push_url" | cmp -s - "$TMP_WORK/resolved"
+}
+
+probe_remote="pado-check-$$-$RANDOM"
+# Some Git versions require a local remote entry before accepting a -c URL.
+git -C "$OUTBOUND_REPO" config --local "remote.$probe_remote.skipDefaultUpdate" true 2>/dev/null \
+  || stop "could not prepare outbound URL check; no snapshot push"
+for push_url in "${PUSH_URLS[@]}"; do
+  check_resolution -c "remote.$probe_remote.url=$push_url" remote get-url --push --all "$probe_remote" \
+    || stop "outbound push URL could not be confirmed; no snapshot push"
+  check_resolution ls-remote --get-url "$push_url" \
+    || stop "outbound fetch URL could not be confirmed; no snapshot push"
+done
+
+# ls-remote also matches suffixes. An empty lease requires an absent ref.
+EXPECTED_OIDS=()
+for push_url in "${PUSH_URLS[@]}"; do
+  remote_refs=$(git -C "$OUTBOUND_REPO" ls-remote --refs "$push_url" "$WIP_REF" 2>/dev/null) \
+    || stop "snapshot ref lookup failed; no push"
+  expected=""
+  while IFS=$'\t' read -r oid ref; do
+    if [ "$ref" = "$WIP_REF" ]; then
+      expected=$oid
+      break
+    fi
+  done <<< "$remote_refs"
+  EXPECTED_OIDS+=("$expected")
+done
+
 snapshot_git() {
   GIT_INDEX_FILE="$TMP_INDEX" git -C "$REPO" "$@"
 }
@@ -279,65 +338,30 @@ synthetic_commit() {
 # Probe with a harmless root commit. Never upload local HEAD or its history.
 EMPTY_TREE=$(git -C "$REPO" mktree </dev/null) || exit 1
 PROBE_COMMIT=$(synthetic_commit "$EMPTY_TREE" "pado-wip write probe") || exit 1
-HOST=$(hostname -s 2>/dev/null || printf 'host')
-HOST=$(printf '%s' "$HOST" | tr -c 'A-Za-z0-9._-' '-')
-[ -n "$HOST" ] || HOST="host"
 PROBE="refs/pado-wip/_probe/$HOST/$$-$(date +%s)-${RANDOM:-0}"
-
-HEAD_SHA=$(git -C "$REPO" rev-parse --verify HEAD 2>/dev/null) || HEAD_SHA="unborn"
-if branch=$(git -C "$REPO" symbolic-ref --quiet --short HEAD 2>/dev/null); then
-  :
-elif [ "$HEAD_SHA" = "unborn" ]; then
-  branch="unborn"
-else
-  branch="detached-${HEAD_SHA%${HEAD_SHA#????????????}}"
-fi
-WIP_REF="refs/pado-wip/$HOST/$branch"
-git check-ref-format "$WIP_REF" >/dev/null 2>&1 \
-  || stop "derived mirror ref is invalid; snapshot was not pushed"
 
 SNAPSHOT_COMMIT=$(synthetic_commit "$TREE" "pado-wip snapshot") || exit 1
 
 # Transfer only the two synthetic roots into a clean temporary repository. All
 # outbound writes use the exact URLs already validated above, with local hooks
 # disabled, so repository config cannot change the destination or upload LFS.
-OUTBOUND_REPO="$TMP_WORK/outbound.git"
-OUTBOUND_PACK="$TMP_WORK/outbound.pack"
-git init -q --bare --template= "$OUTBOUND_REPO" || exit 1
 if ! printf '%s\n%s\n' "$PROBE_COMMIT" "$SNAPSHOT_COMMIT" \
     | git -C "$REPO" pack-objects --stdout --revs > "$OUTBOUND_PACK"; then
   log "ERROR: could not isolate outbound snapshot objects"
   exit 1
 fi
 git -C "$OUTBOUND_REPO" index-pack --stdin < "$OUTBOUND_PACK" >/dev/null || exit 1
-
-# Compare complete output, including trailing newlines, before any probe.
-check_resolution() {
-  git -C "$OUTBOUND_REPO" "$@" > "$TMP_WORK/resolved" 2>/dev/null &&
-    printf '%s\n' "$push_url" | cmp -s - "$TMP_WORK/resolved"
+# A pattern refspec maps this sole ref literally. An explicit destination
+# can resolve to refs/heads/<full-ref> when the target is absent.
+git -C "$OUTBOUND_REPO" update-ref "$WIP_REF" "$SNAPSHOT_COMMIT" 2>/dev/null || {
+  log "ERROR: could not prepare outbound snapshot ref"
+  exit 1
 }
-
-probe_remote="pado-check-$$-$RANDOM"
-# Some Git versions require a local remote entry before accepting a -c URL.
-git -C "$OUTBOUND_REPO" config --local "remote.$probe_remote.skipDefaultUpdate" true 2>/dev/null \
-  || stop "could not prepare outbound URL check; no snapshot push"
-for push_url in "${PUSH_URLS[@]}"; do
-  check_resolution -c "remote.$probe_remote.url=$push_url" remote get-url --push --all "$probe_remote" \
-    || stop "outbound push URL could not be confirmed; no snapshot push"
-  check_resolution ls-remote --get-url "$push_url" \
-    || stop "outbound fetch URL could not be confirmed; no snapshot push"
-done
 
 push_exact() {
   destination=$1
   refspec=$2
   git -C "$OUTBOUND_REPO" push --no-verify -q "$destination" "$refspec" 2>/dev/null
-}
-
-push_exact_force() {
-  destination=$1
-  refspec=$2
-  git -C "$OUTBOUND_REPO" push --no-verify -q -f "$destination" "$refspec" 2>/dev/null
 }
 
 PROBED_URLS=()
@@ -364,8 +388,15 @@ if [ "$cleanup_failed" != 0 ]; then
 fi
 log "PRECONDITION: unique write probe succeeded and was removed"
 
-for push_url in "${PUSH_URLS[@]}"; do
-  if ! push_exact_force "$push_url" "$SNAPSHOT_COMMIT:$WIP_REF"; then
+for i in "${!PUSH_URLS[@]}"; do
+  read_source_head
+  if [ "$current_head" != "$HEAD_SHA" ] || [ "$current_branch" != "$BRANCH" ]; then
+    log "ERROR: source HEAD or branch changed before snapshot push"
+    exit 1
+  fi
+  if ! git -C "$OUTBOUND_REPO" push --no-verify -q \
+      "--force-with-lease=$WIP_REF:${EXPECTED_OIDS[$i]}" \
+      "${PUSH_URLS[$i]}" "$WIP_REF*:$WIP_REF*" 2>/dev/null; then
     log "ERROR: snapshot push failed"
     exit 1
   fi
