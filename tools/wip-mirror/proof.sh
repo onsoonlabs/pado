@@ -168,18 +168,25 @@ cp "$SCAN_SRC/copy-0" "$SCAN_SRC/copy-1"
 scan_case duplicate-secret 4 content-pattern
 rm "$SCAN_SRC"/copy-* "$SCAN_SRC/plain"
 
+# UTF-16LE text without any attributes.
+secret="pass""word=$(printf '%016d' 7)"
+{ printf '\377\376'; for ((i=0; i<${#secret}; i++)); do printf '%s\0' "${secret:i:1}"; done; } > "$SCAN_SRC/wide"
+scan_case wide-secret 4 content-pattern
+rm "$SCAN_SRC/wide"
+
 header='version https://git-lfs.github.com/spec/v1'
 printf '%s' "$header" > "$SCAN_SRC/data"
 scan_case eof 4 git-lfs-pointer
 printf '%s\n' "$header" > "$SCAN_SRC/data"
 scan_case lf 4 git-lfs-pointer
+printf '%s\r\noid sha256:%064d\r\nsize 42\r\n' "$header" 0 > "$SCAN_SRC/data"
+scan_case crlf 4 git-lfs-pointer
 printf '%sx' "$header" > "$SCAN_SRC/data"
-printf '%s\r\n' "$header" > "$SCAN_SRC/crlf"
 printf '%s\0' "$header" > "$SCAN_SRC/binary"
 printf '\n%s\n' "$header" > "$SCAN_SRC/second"
 dd if=/dev/zero bs=1048576 count=8 > "$SCAN_SRC/large" 2>/dev/null || exit 1
 scan_case nonpointers 0
-if awk '($1 > 64) {exit 1} END {if (NR != 5) exit 1}' "$WORK/sizes"; then
+if awk '($1 > 64) {exit 1} END {if (NR != 4) exit 1}' "$WORK/sizes"; then
   ok "bounded LFS reads including 8 MiB without newline"
 else
   bad "unexpected LFS prefix sizes"
@@ -418,9 +425,13 @@ driver_proof() (
   case "$1" in
     unset|unspecified) printf 'payload filter=%s\n' "$1" > "$src/.git/info/attributes" ;;
     disabled) printf 'payload -filter\n' > "$src/.gitattributes" ;;
-    blocked|sensitive)
+    blocked|sensitive|token|email)
       file=$'odd name\nline.filtered'
-      [ "$1" = blocked ] || file="hidden-$marker.filtered"
+      case "$1" in
+        sensitive) file="hidden-$marker.filtered" ;;
+        token) file="hidden_gh""p_$(printf '%024d' 0).filtered" ;;
+        email) file="hidden.person""@example.test.filtered" ;;
+      esac
       printf '*.filtered filter=ordinary\n' > "$src/.gitattributes" ;;
   esac
   printf 'original\r\n' > "$src/$file"
@@ -430,7 +441,7 @@ driver_proof() (
   case "$1" in
     enum) [ "$rc" = 1 ] && [ -s "$TEST_DIR/config-calls" ] && one_reason ERROR &&
             [ -z "$(snapshot_ref "$dest")" ] ;;
-    blocked|sensitive)
+    blocked|sensitive|token|email)
       [ "$rc" = 4 ] && one_reason external-filter && [ -z "$(snapshot_ref "$dest")" ] &&
         grep -qF 'reason=external-filter (path and value not recorded)' "$PADO_LOG" &&
         ! grep -qE 'odd|hidden|filtered' "$PADO_LOG" || exit 1
@@ -440,7 +451,7 @@ driver_proof() (
          cmp -s "$src/payload" "$TEST_DIR/stored" && [ "$(wc -l < "$TEST_DIR/config-calls")" -eq 1 ] ;;
   esac
 )
-for driver_case in unset unspecified changed disabled unused blocked sensitive enum; do
+for driver_case in unset unspecified changed disabled unused blocked sensitive token email enum; do
   if driver_proof "$driver_case" 2> "$WORK/driver-errors"; then
     ok "filter isolation ($driver_case)"
   else
