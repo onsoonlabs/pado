@@ -259,7 +259,7 @@ scan_tree() {
     printf '%s\n' "$path" || { fail_scan "$object_id" tree; return; }
     case "$entry" in '040000 tree '*) path="$path/" ;; esac
     case "$path" in
-      PLANS/|RESEARCH/|.pado-local/|*.xcresult/|.env.*/) fail_path_once "$object_id" ;;
+      PLANS/|RESEARCH/|.pado-local/|*.xcresult/|.env/|.env.*/) fail_path_once "$object_id" ;;
       tools/)
         # Only this rule spans multiple directory components.
         if ! git ls-tree -d -z --full-tree "$object_id" -- tools/wip-mirror/run \

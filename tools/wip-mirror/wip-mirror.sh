@@ -18,7 +18,7 @@ PRIVATE_NAME_PATTERN="$SECRET_PATTERN|AK""IA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|sk
 log() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" 2>/dev/null >> "$LOG"; }
 sensitive_path() {
   case "$1" in
-    .env|.env.*|*/.env|*/.env.*|*.pem|*.key|id_rsa|*/id_rsa|id_ed25519|*/id_ed25519) return 0 ;;
+    .env|.env/*|.env.*|*/.env|*/.env/*|*/.env.*|*.pem|*.key|id_rsa|*/id_rsa|id_ed25519|*/id_ed25519) return 0 ;;
     *) return 1 ;;
   esac
 }
