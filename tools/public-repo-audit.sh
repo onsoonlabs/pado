@@ -17,8 +17,14 @@ fi
 # Clear repository overrides before Git runs. Keep transport and auth settings.
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_INDEX_FILE \
   GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH GIT_NAMESPACE \
-  GIT_GRAFT_FILE GIT_SHALLOW_FILE GIT_REPLACE_REF_BASE GIT_NO_REPLACE_OBJECTS \
+  GIT_SHALLOW_FILE GIT_REPLACE_REF_BASE \
   GIT_PREFIX GIT_CONFIG GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM
+
+# All Git queries must see the same original history, even after cd.
+TMP_BASE=$(CDPATH= cd -- "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P) || exit 1
+TMP_WORK=$(mktemp -d "$TMP_BASE/pado-public-audit.XXXXXX" 2>/dev/null) || exit 1
+trap 'rm -rf -- "$TMP_WORK"' EXIT
+export GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE="$TMP_WORK/no-grafts"
 
 # Injected settings can also redirect the repository. File-based settings are
 # the repository's own business, and a missing path is reported below.
@@ -40,9 +46,6 @@ if ! shallow=$(git rev-parse --is-shallow-repository 2>/dev/null) || [ "$shallow
   printf 'PUBLIC-AUDIT FAIL: cannot audit shallow or unverified history. Fetch full history with git fetch --unshallow.\n' >&2
   exit 1
 fi
-
-TMP_WORK=$(mktemp -d "${TMPDIR:-/tmp}/pado-public-audit.XXXXXX") || exit 1
-trap 'rm -rf -- "$TMP_WORK"' EXIT
 
 FAIL=0
 PATH_FAILURE_REPORTED=0
@@ -73,16 +76,24 @@ fail_object() {
   object_id=$1
   object_type=$2
   rule=$3
-  printf 'PUBLIC-AUDIT FAIL: reachable %s %s violates %s (matched value omitted)\n' \
-    "$object_type" "$(short_oid "$object_id")" "$rule" >&2
+  if [ "$object_type" = ref ]; then
+    printf 'PUBLIC-AUDIT FAIL: branch or tag name violates %s (name omitted)\n' "$rule" >&2
+  else
+    printf 'PUBLIC-AUDIT FAIL: reachable %s %s violates %s (matched value omitted)\n' \
+      "$object_type" "$(short_oid "$object_id")" "$rule" >&2
+  fi
   FAIL=1
 }
 
 fail_scan() {
   object_id=$1
   object_type=$2
-  printf 'PUBLIC-AUDIT FAIL: could not inspect reachable %s %s\n' \
-    "$object_type" "$(short_oid "$object_id")" >&2
+  if [ "$object_type" = ref ]; then
+    printf 'PUBLIC-AUDIT FAIL: could not inspect branch or tag names\n' >&2
+  else
+    printf 'PUBLIC-AUDIT FAIL: could not inspect reachable %s %s\n' \
+      "$object_type" "$(short_oid "$object_id")" >&2
+  fi
   FAIL=1
 }
 
@@ -161,19 +172,79 @@ scan_pattern() {
   esac
 }
 
-scan_emails() {
-  local emails email
-  emails=$(LC_ALL=C grep -a -Eo "$EMAIL_PATTERN" "$1" 2>/dev/null)
-  case "$?" in
-    0|1) ;;
-    *) fail_scan "$object_id" "$object_type" ;;
+allowed_email() {
+  case "$1" in
+    git@github.com|*@users.noreply.github.com|noreply@github.com|noreply@anthropic.com|noreply@openai.com) return 0 ;;
+    *) return 1 ;;
   esac
-  for email in $emails; do
-    case "$email" in
-      git@github.com|*@users.noreply.github.com|noreply@github.com|noreply@anthropic.com|noreply@openai.com) ;;
-      *) fail_object "$object_id" "$object_type" "non-noreply-email" ;;
-    esac
-  done
+}
+
+scan_emails() {
+  local LC_ALL=C pattern="$EMAIL_PATTERN" line email
+  local asset='@[0-9]x\.([pP][nN][gG]|[jJ][pP][eE]?[gG]|[gG][iI][fF]|[wW][eE][bB][pP]|[hH][eE][iI][cC]|[sS][vV][gG])$'
+  # Names need the character after each match to distinguish asset suffixes.
+  if [ "${2:-}" = names ]; then pattern=".*$EMAIL_PATTERN.*"; fi
+  LC_ALL=C grep -a -Eo "$pattern" "$1" 2>/dev/null > "$TMP_WORK/emails"
+  case "$?" in
+    0) ;;
+    1) return ;;
+    *) fail_scan "$object_id" "$object_type"; return ;;
+  esac
+  while IFS= read -r line; do
+    if [ "${2:-}" = names ]; then
+      while [[ "$line" =~ $EMAIL_PATTERN ]]; do
+        email=${BASH_REMATCH[0]}
+        line=${line#*"$email"}
+        allowed_email "$email" && continue
+        if [[ "$email" =~ $asset && "$line" != [@A-Za-z0-9._%+-]* ]]; then
+          continue
+        fi
+        fail_object "$object_id" "$object_type" non-noreply-email
+        return
+      done
+    elif ! allowed_email "$line"; then
+      fail_object "$object_id" "$object_type" non-noreply-email
+      return
+    fi
+  done < "$TMP_WORK/emails" || fail_scan "$object_id" "$object_type"
+}
+
+scan_names() {
+  local LC_ALL=C line key before
+  scan_emails "$1" names
+  LC_ALL=C grep -a -E "$CREDENTIAL_PATTERN" "$1" 2>/dev/null > "$TMP_WORK/keys"
+  case "$?" in
+    0) ;;
+    1) return ;;
+    *) fail_scan "$object_id" "$object_type"; return ;;
+  esac
+  while IFS= read -r line; do
+    while [[ "$line" =~ $CREDENTIAL_PATTERN ]]; do
+      key=${BASH_REMATCH[0]}
+      # Ordinary words such as disk- end in the prefix. Keys carry uppercase
+      # letters or one long unbroken run.
+      before=${line%%"$key"*}
+      if [[ "$key" != "$OPENAI_PREFIX"* || "$before" != *[A-Za-z0-9] || "$key" = *[A-Z]* \
+          || "$key" =~ [a-z0-9]{32} ]]; then
+        fail_object "$object_id" "$object_type" credential-pattern
+        return
+      fi
+      # A real key can start inside the exempt match.
+      line=${line#"$before"?}
+    done
+  done < "$TMP_WORK/keys" || fail_scan "$object_id" "$object_type"
+}
+
+scan_refs() {
+  local object_id= object_type=ref names="$TMP_WORK/refs"
+  if ! git for-each-ref --format='%(refname)' refs/heads refs/remotes refs/tags \
+      > "$names" 2>/dev/null; then
+    printf 'PUBLIC-AUDIT FAIL: could not enumerate branch or tag names\n' >&2
+    exit 1
+  fi
+  printf '%s\n' "${GITHUB_HEAD_REF:-}" "${GITHUB_REF_NAME:-}" >> "$names" \
+    || { fail_scan "$object_id" "$object_type"; return; }
+  scan_names "$names"
 }
 
 scan_tree() {
@@ -205,8 +276,7 @@ scan_tree() {
 
   # Only a Windows absolute path can appear inside a single Git name.
   scan_pattern "$WINDOWS_PATH_PATTERN" "$names" personal-path
-  scan_pattern "$CREDENTIAL_PATTERN" "$names" credential-pattern
-  scan_emails "$names"
+  scan_names "$names"
 }
 
 validate_types() {
@@ -223,6 +293,8 @@ validate_types() {
     return 1
   fi
 }
+
+scan_refs
 
 OBJECTS="$TMP_WORK/objects"
 TYPES="$TMP_WORK/types"
