@@ -7,6 +7,13 @@ AUDIT="$SCRIPT_DIR/public-repo-audit.sh"
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/pado-public-audit.XXXXXX") || exit 1
 trap 'rm -rf -- "$ROOT"' EXIT
 
+for name in "${!GIT_@}"; do
+  unset "$name"
+done
+export HOME="$ROOT/home"
+mkdir "$HOME" || exit 1
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
+
 PASS=0
 FAIL=0
 
@@ -266,6 +273,18 @@ git -C "$PATH_HISTORY_REPO" commit -qm add-sensitive-path
 git -C "$PATH_HISTORY_REPO" rm -q .env
 git -C "$PATH_HISTORY_REPO" commit -qm delete-sensitive-path
 expect_block "deleted reachable sensitive path blocked" "$PATH_HISTORY_REPO"
+
+check_inherited_paths() {
+  GIT_DIR="$1/.git" GIT_WORK_TREE="$1" GIT_INDEX_FILE="$1/.git/index" \
+    GIT_OBJECT_DIRECTORY="$1/.git/objects" bash "$AUDIT" "$2" > "$ROOT/result.log" 2>&1
+  if [ "$?" = "$3" ]; then
+    ok "$4"
+  else
+    bad "$4"
+  fi
+}
+check_inherited_paths "$SAFE_REPO" "$PATH_HISTORY_REPO" 1 "clean caller cannot hide forbidden history"
+check_inherited_paths "$PATH_HISTORY_REPO" "$SAFE_REPO" 0 "forbidden caller history ignored"
 
 # A tag can make a tree public without making that tree part of any commit.
 TREE_TAG_REPO=$(clone_fixture tree-tag)
