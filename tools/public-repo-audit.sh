@@ -179,12 +179,21 @@ allowed_email() {
   esac
 }
 
+# A failed redirect returns 1, just like a search without matches. Status 2
+# survives unless grep itself ran.
+search_to() {
+  local output=$1 rc=2
+  shift
+  { LC_ALL=C grep -a "$@"; rc=$?; } 2>/dev/null > "$output"
+  return "$rc"
+}
+
 scan_emails() {
   local LC_ALL=C pattern="$EMAIL_PATTERN" line email
   local asset='@[0-9]x\.([pP][nN][gG]|[jJ][pP][eE]?[gG]|[gG][iI][fF]|[wW][eE][bB][pP]|[hH][eE][iI][cC]|[sS][vV][gG])$'
   # Names need the character after each match to distinguish asset suffixes.
   if [ "${2:-}" = names ]; then pattern=".*$EMAIL_PATTERN.*"; fi
-  LC_ALL=C grep -a -Eo "$pattern" "$1" 2>/dev/null > "$TMP_WORK/emails"
+  search_to "$TMP_WORK/emails" -Eo "$pattern" "$1"
   case "$?" in
     0) ;;
     1) return ;;
@@ -212,7 +221,7 @@ scan_emails() {
 scan_names() {
   local LC_ALL=C line key before
   scan_emails "$1" names
-  LC_ALL=C grep -a -E "$CREDENTIAL_PATTERN" "$1" 2>/dev/null > "$TMP_WORK/keys"
+  search_to "$TMP_WORK/keys" -E "$CREDENTIAL_PATTERN" "$1"
   case "$?" in
     0) ;;
     1) return ;;

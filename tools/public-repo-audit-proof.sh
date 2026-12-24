@@ -338,6 +338,21 @@ for type in tree blob; do
   [ -e "$marker" ] || bad "$type email extraction failure fixture did not execute"
 done
 
+# A result file that cannot be opened must not read as "no matches".
+stage="unwritable result files"
+OPEN_BIN="$ROOT/open-bin"
+mkdir -p "$OPEN_BIN"
+cat > "$OPEN_BIN/git" <<'STUB'
+#!/bin/bash
+mkdir -p "${GIT_GRAFT_FILE%/*}/$PADO_BLOCKED_RESULT"
+exec "$PADO_REAL_GIT" "$@"
+STUB
+chmod +x "$OPEN_BIN/git"
+for result in emails keys; do
+  PADO_REAL_GIT="$REAL_GIT" PADO_BLOCKED_RESULT="$result" PATH="$OPEN_BIN:$PATH" \
+    expect_failure "unwritable $result file failed closed" "$BASE_REPO" "could not inspect reachable tree"
+done
+
 stage="GitHub merge metadata"
 # GitHub's current PR merge commit may carry the intentionally public account
 # email as author. Only the exact event SHA may receive that narrow allowance.
