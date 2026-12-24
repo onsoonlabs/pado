@@ -237,6 +237,82 @@ else
 fi
 rm -f -- "$SRC/scheduler.txt"
 
+# Scan the original sources at their repository paths.
+SELF_SRC="$ROOT/self-src"
+SELF_BARE="$ROOT/self.git"
+init_committed_repo "$SELF_SRC"
+git init -q --bare "$SELF_BARE"
+git -C "$SELF_SRC" remote add origin "$SELF_BARE"
+mkdir -p "$SELF_SRC/tools/wip-mirror" || exit 1
+cp "$SCRIPT_DIR/wip-mirror.sh" "$SCRIPT_DIR/proof.sh" "$SELF_SRC/tools/wip-mirror/" || exit 1
+cp "$SCRIPT_DIR/../public-repo-audit.sh" "$SCRIPT_DIR/../public-repo-audit-proof.sh" "$SELF_SRC/tools/" || exit 1
+if PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$SELF_SRC" origin >/dev/null \
+    && [ -n "$(snapshot_ref "$SELF_BARE")" ]; then
+  ok "mirror and audit sources mirrored"
+else
+  bad "mirror or audit sources blocked"
+fi
+printf '%s\n' "PRIVATE"" KEY" >> "$SELF_SRC/tools/wip-mirror/wip-mirror.sh"
+PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$SELF_SRC" origin >/dev/null
+if [ "$?" = 4 ]; then
+  ok "synthetic key marker in mirror source blocked"
+else
+  bad "synthetic key marker in mirror source missed"
+fi
+
+GATE_SRC="$ROOT/gate-src"
+init_committed_repo "$GATE_SRC"
+mkdir "$GATE_SRC/sub"
+touch "$GATE_SRC/empty"
+printf 'ordinary\n' > "$GATE_SRC/large"
+dd if=/dev/zero bs=65536 count=16 >> "$GATE_SRC/large" 2>/dev/null || exit 1
+printf 'binary\0data\n' > "$GATE_SRC/binary"
+git -C "$GATE_SRC" remote add origin "$SELF_BARE"
+if PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$GATE_SRC" origin >/dev/null; then
+  ok "empty, large and binary blobs mirrored"
+else
+  bad "empty, large or binary blob blocked"
+fi
+
+for key_path in id_rsa id_ed25519 sub/id_rsa sub/id_ed25519; do
+  gate_bare=$(mktemp -d "$ROOT/key.XXXXXX") || exit 1
+  git init -q --bare "$gate_bare" || exit 1
+  git -C "$GATE_SRC" config remote.origin.url "$gate_bare" || exit 1
+  printf 'harmless\n' > "$GATE_SRC/$key_path"
+  PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$GATE_SRC" origin >/dev/null
+  rc=$?
+  if [ "$rc" = 4 ] && refs=$(git -C "$gate_bare" for-each-ref) && [ -z "$refs" ]; then
+    ok "sensitive key name blocked with zero refs"
+  else
+    bad "sensitive key name check failed (exit $rc)"
+  fi
+  rm -f -- "$GATE_SRC/$key_path"
+done
+
+# Fail only the LFS read or header search.
+mkdir "$WORK/fail-head" "$WORK/fail-grep"
+printf '#!/bin/sh\nexit 1\n' > "$WORK/fail-head/head"
+cat > "$WORK/fail-grep/grep" <<'STUB'
+#!/bin/sh
+case "$*" in *git-lfs.github.com/spec/v1*) exit 2 ;; esac
+exec /usr/bin/grep "$@"
+STUB
+chmod +x "$WORK/fail-head/head" "$WORK/fail-grep/grep"
+for stage in head grep; do
+  gate_bare="$ROOT/$stage.git"
+  git init -q --bare "$gate_bare" || exit 1
+  git -C "$GATE_SRC" config remote.origin.url "$gate_bare" || exit 1
+  PATH="$WORK/fail-$stage:$PATH" PADO_LOG="$WORK/$stage.log" PADO_TEST_APPROVED_REMOTE=1 \
+    bash "$MIRROR" "$GATE_SRC" origin >/dev/null
+  rc=$?
+  if [ "$rc" = 1 ] && refs=$(git -C "$gate_bare" for-each-ref) && [ -z "$refs" ] \
+      && grep -q 'ERROR: LFS' "$WORK/$stage.log"; then
+    ok "LFS $stage failure logged with zero refs"
+  else
+    bad "LFS $stage failure mishandled (exit $rc)"
+  fi
+done
+
 # 12. A deleted secret in local commit history never reaches the remote.
 HISTORY_SRC="$ROOT/history-src"
 HISTORY_BARE="$ROOT/history-remote.git"
