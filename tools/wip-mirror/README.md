@@ -27,7 +27,11 @@ The script stops before sending a snapshot unless all of these checks pass:
    results, missing push access, URL credentials, and unapproved URLs all stop.
 2. It builds the immutable Git tree first and scans the exact blobs that would
    be pushed. Sensitive filenames, common credential patterns, external Git
-   filters, and Git LFS pointers stop the run.
+   filter attributes detected during preflight, and Git LFS pointers stop
+   the run. The mirror also disables configured filter drivers while
+   building the snapshot. This covers driver names that Git reports like
+   attribute states (`unset` and `unspecified`) and changes to attributes
+   after preflight.
 3. It sends a harmless, empty root commit to a unique probe ref and requires
    successful probe cleanup.
 4. It creates the snapshot as a synthetic root commit. Local `HEAD` and its
@@ -54,6 +58,22 @@ Each run replaces that ref only if it still has the value observed before
 file collection. If an overlapping run updates it first, the stale push fails
 and you can rerun the mirror. Ordinary branch listings and clones do not fetch
 it automatically.
+
+Before the first commit the ref still uses the branch name. Detached
+worktrees at the same commit get separate refs. From the original worktree
+at that commit, compute the last component with:
+
+```sh
+head=$(git rev-parse --verify HEAD) &&
+git_dir=$(git rev-parse --absolute-git-dir) &&
+id=$(printf %s "$git_dir" | git hash-object --stdin) &&
+printf 'detached-%.12s-%.12s\n' "$head" "$id"
+```
+
+Moving the worktree to a different absolute Git directory creates a new
+ref. A linked worktree can keep its Git directory when only the checkout
+moves. Older `detached-<12-digit-HEAD>` refs stay in place and can be
+restored using the same steps below.
 
 ## Use
 
@@ -93,11 +113,17 @@ Exit `0` means the snapshot was mirrored. Exit `5` means it was mirrored
 with nested repository contents omitted. Both print the snapshot SHA on
 stdout. All failures leave stdout empty. A warning or failure sends one
 line to stderr and, once the log is safe to open, to the log.
+Only stderr can include a shell-quoted relative path for a blocked filter
+or a file whose original bytes could not be read. The mirror omits this
+hint for sensitive names and credential patterns.
 
 | Exit | Reason | Next step |
 | --- | --- | --- |
 | 1 | Repository or remote unavailable | Check the worktree path, remote name and push URLs. |
 | 1 | Log, temporary storage or snapshot build error | Check permissions, free space, the source index and nested repository HEADs. |
+| 1 | HEAD or worktree identity unavailable | Check the branch, refs and Git installation. Before the first commit, Git must support `show-ref --exists`. |
+| 1 | Original file bytes unavailable | Check file access and free space. Retry with a stable worktree. |
+| 1 | Filter configuration lookup failed | Check Git configuration and temporary storage. |
 | 1 | Source changed or snapshot push failed | Compare remote refs, check write access and retry with the source stable. |
 | 3 | Missing approval or URL mismatch | Verify every effective push URL, check Git URL rewrites and approve each exact URL locally. |
 | 3 | GitHub access or privacy check failed | Check the signed-in account, private visibility and push permission. Remove credentials from URLs. |
@@ -158,13 +184,22 @@ ref='refs/pado-wip/<host>/<branch>'
 git init -q recovered
 cd recovered
 git fetch "$push_url" "$ref"
-git checkout --detach FETCH_HEAD
+printf '%s\n' '* -text -ident -filter !working-tree-encoding' > .git/info/attributes
+git -c core.autocrlf=false checkout --detach FETCH_HEAD
 git rev-parse HEAD
 ```
 
 Compare HEAD with the SHA printed by the mirror if you have it.
-Git preserves file contents and executable bits. It does not preserve mtimes,
-extended attributes, ACLs, or untracked ignored files.
+Keep the override in the new repository through checkout. Its
+`info/attributes` takes precedence over the snapshot's `.gitattributes`.
+Together with the checkout setting, it prevents line ending, ident,
+encoding and filter conversions. Review the override before using this
+repository for further development.
+
+For included regular files, the snapshot preserves working file bytes and
+Git's executable bit. Symlinks store the link target. Restore on a filesystem
+that supports those features. Git does not preserve other permission bits,
+mtimes, extended attributes, ACLs or untracked ignored files.
 
 ## Offline proof
 
@@ -183,11 +218,13 @@ both `gh` and `git push` and fail on any push attempt. The checks cover:
 - unknown/public/unapproved destinations and mismatched push URLs;
 - a test bypass restricted to the local harness;
 - source state invariance and byte-identical content restoration;
+- detached worktree isolation, legacy refs and failed HEAD lookups;
+- raw line endings, encodings and ident expansions through checkout;
 - restore from a separate push URL, partial push failures and redacted diagnostics;
 - clean and dirty submodules and untracked repositories with and without commits;
 - ignored, staged, untracked, unusual-name, and subdirectory cases;
 - exact-tree secret blocking without value logging;
-- external-filter and Git LFS rejection before hooks or remote writes;
+- filter driver isolation, external-filter and Git LFS rejection before remote writes;
 - GitHub API host pinning and validation-to-push destination binding;
 - local-history exclusion, repeat snapshots, and unborn repositories;
 - unique probe cleanup, URL-credential redaction, and private log permissions.
