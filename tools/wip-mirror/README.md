@@ -187,13 +187,18 @@ for the empty repository and fetch just that ref:
 
 ```sh
 ref='refs/pado-wip/<host>/<branch>'
-git init -q recovered
-cd recovered
-git fetch "$push_url" "$ref"
-printf '%s\n' '* -text -ident -filter !working-tree-encoding' > .git/info/attributes
-git -c core.autocrlf=false checkout --detach FETCH_HEAD
-git rev-parse HEAD
+mkdir recovered &&
+  git init -q recovered &&
+  git -C recovered fetch "$push_url" "$ref" &&
+  mkdir -p recovered/.git/info &&
+  printf '%s\n' '* -text -ident -filter !working-tree-encoding' > recovered/.git/info/attributes &&
+  git -C recovered -c core.autocrlf=false checkout --detach FETCH_HEAD &&
+  git -C recovered rev-parse HEAD
 ```
+
+The commands stop at the first failure and never reuse an existing
+`recovered` directory. After a failed fetch, delete the new directory
+before trying again.
 
 Compare HEAD with the SHA printed by the mirror if you have it.
 Keep the override in the new repository through checkout. Its
@@ -216,8 +221,12 @@ wrong line endings or encoding, fetch the same ref into another new
 repository and let Git convert them back. Keep external filters off:
 
 ```sh
-printf '%s\n' '* -filter' > .git/info/attributes
-git checkout --detach FETCH_HEAD
+mkdir recovered-old &&
+  git init -q recovered-old &&
+  git -C recovered-old fetch "$push_url" "$ref" &&
+  mkdir -p recovered-old/.git/info &&
+  printf '%s\n' '* -filter' > recovered-old/.git/info/attributes &&
+  git -C recovered-old checkout --detach FETCH_HEAD
 ```
 
 This follows the snapshot's `.gitattributes` and your own `core.autocrlf`.

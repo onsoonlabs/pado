@@ -24,7 +24,12 @@ PASS=0
 FAIL=0
 
 ok() { printf 'PASS: %s\n' "$1"; PASS=$((PASS + 1)); }
-bad() { printf 'FAIL: %s\n' "$1"; FAIL=$((FAIL + 1)); }
+bad() {
+  printf 'FAIL: %s\n' "$1"
+  # Expected refusals write to this file, so show it only when a case fails.
+  [ ! -s "$ERR" ] || sed 's/^/  last captured stderr: /' "$ERR"
+  FAIL=$((FAIL + 1))
+}
 
 OUT="$WORK/stdout"
 ERR="$WORK/stderr"
@@ -103,11 +108,57 @@ init_committed_repo() {
   git -C "$repo" commit -qm baseline
 }
 
-restore_ref() (
-  git init -q "$3" && cd "$3" && git fetch -q "$1" "$2" &&
-    printf '%s\n' '* -text -ident -filter !working-tree-encoding' > .git/info/attributes &&
-    git -c core.autocrlf=false checkout -q --detach FETCH_HEAD
+# Run the restore commands exactly as the README prints them.
+RESTORE_COMMANDS=$(awk '/^```/ {if (block ~ /core\.autocrlf=false checkout/) printf "%s", block; block=""; next}
+  !/^ref=/ {block = block $0 "\n"}' "$SCRIPT_DIR/README.md")
+[ -n "$RESTORE_COMMANDS" ] || exit 1
+run_restore() (
+  cd "$3" && push_url=$1 ref=$2 bash -c "$RESTORE_COMMANDS" >/dev/null 2>&1
 )
+restore_ref() {
+  local dir
+  dir=$(mktemp -d "$ROOT/restore.XXXXXX") && run_restore "$1" "$2" "$dir" && mv "$dir/recovered" "$3"
+}
+
+# A failed step must stop the documented commands before they touch other files.
+restore_failure() (
+  caller="$ROOT/restore-$1"
+  remote="$ROOT/restore-remote-$1"
+  init_committed_repo "$remote" && git -C "$remote" update-ref refs/pado-wip/host/main HEAD || exit 1
+  ref=refs/pado-wip/host/main
+  init_committed_repo "$caller"
+  mkdir -p "$caller/.git/info" && printf 'mine\n' > "$caller/.git/info/attributes" || exit 1
+  case "$1" in
+    folder)
+      init_committed_repo "$caller/recovered"
+      printf 'edited\n' > "$caller/recovered/tracked.txt" ;;
+    file) printf 'mine\n' > "$caller/recovered" ;;
+    fetch) ref=refs/pado-wip/host/missing ;;
+    template)
+      mkdir "$WORK/empty-template" || exit 1
+      export GIT_TEMPLATE_DIR="$WORK/empty-template" ;;
+  esac
+  manifest "$caller" > "$WORK/restore-before" || exit 1
+  run_restore "$remote" "$ref" "$caller"
+  rc=$?
+  if [ "$1" = template ]; then
+    [ "$rc" = 0 ] && cmp -s "$remote/tracked.txt" "$caller/recovered/tracked.txt"
+    exit
+  fi
+  # A failed fetch can leave only the empty new repository.
+  if [ "$1" = fetch ]; then
+    [ ! -e "$caller/recovered/tracked.txt" ] && rm -rf -- "$caller/recovered" || exit 1
+  fi
+  manifest "$caller" > "$WORK/restore-after" || exit 1
+  [ "$rc" != 0 ] && cmp -s "$WORK/restore-before" "$WORK/restore-after"
+)
+for failure in folder file fetch template; do
+  if restore_failure "$failure"; then
+    ok "documented restore handled $failure case safely"
+  else
+    bad "documented restore mishandled $failure case"
+  fi
+done
 
 # Count blob reads and observe the binary prefix before cleanup.
 SCAN_SRC="$ROOT/scan-src"
@@ -484,7 +535,7 @@ capture "$SRC" "$ROOT/before.txt"
 
 # 1. Unknown local destination fails closed without any remote write.
 unset PADO_TEST_APPROVED_REMOTE 2>/dev/null || true
-bash "$MIRROR" "$SRC" origin >/dev/null
+bash "$MIRROR" "$SRC" origin >/dev/null 2> "$ERR"
 rc=$?
 ref_count=$(git -C "$BARE" for-each-ref | wc -l | tr -d ' ')
 if [ "$rc" = 3 ] && [ "$ref_count" = 0 ]; then
@@ -498,7 +549,7 @@ git init -q --bare "$OUTSIDE_REMOTE"
 OUTSIDE_SRC="$ROOT/outside-src"
 init_committed_repo "$OUTSIDE_SRC"
 git -C "$OUTSIDE_SRC" remote add origin "$OUTSIDE_REMOTE"
-PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$OUTSIDE_SRC" origin >/dev/null
+PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$OUTSIDE_SRC" origin >/dev/null 2> "$ERR"
 rc=$?
 outside_refs=$(git -C "$OUTSIDE_REMOTE" for-each-ref | wc -l | tr -d ' ')
 if [ "$rc" = 3 ] && [ "$outside_refs" = 0 ]; then
@@ -509,10 +560,10 @@ fi
 
 # 3. Successful mirror under the exact local harness boundary.
 new_oid=$(git -C "$SRC" hash-object untracked.txt) || exit 1
-manifest "$SRC/.git" > "$WORK/git-before" || exit 1
+manifest "$SRC" > "$WORK/git-before" || exit 1
 PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$SRC" origin >/dev/null
 rc=$?
-manifest "$SRC/.git" > "$WORK/git-after" || exit 1
+manifest "$SRC" > "$WORK/git-after" || exit 1
 WIP_REF=$(snapshot_ref "$BARE")
 if [ "$rc" = 0 ] && [ -n "$WIP_REF" ]; then
   ok "approved harness destination mirrored"
@@ -525,9 +576,9 @@ if cmp -s "$WORK/git-before" "$WORK/git-after" \
     && ! git -C "$SRC" cat-file -e "$MIRROR_SHA" 2>/dev/null \
     && [ "$(git -C "$BARE" rev-parse "$MIRROR_SHA:untracked.txt")" = "$new_oid" ] \
     && git -C "$BARE" fsck --full >/dev/null 2>&1; then
-  ok "source Git files unchanged and remote snapshot self-contained"
+  ok "source files unchanged and remote snapshot self-contained"
 else
-  bad "snapshot objects leaked or remote snapshot incomplete"
+  bad "source files changed or remote snapshot incomplete"
 fi
 
 # 4. Probe is unique per invocation and removed before snapshot upload.
@@ -580,7 +631,7 @@ name-파일.py"
 printf 'token = "%s"\n' "$SECRET_VALUE" > "$WEIRD_FILE"
 capture "$SRC" "$ROOT/before-secret.txt"
 secret_oid=$(git -C "$SRC" hash-object -- "$WEIRD_FILE") || exit 1
-manifest "$SRC/.git" > "$WORK/git-before" || exit 1
+manifest "$SRC" > "$WORK/git-before" || exit 1
 PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$SRC" origin > "$OUT" 2> "$ERR"
 rc=$?
 if one_reason "content-pattern" && ! grep -qE "odd-|name-파일|$SECRET_VALUE" "$ERR" "$PADO_LOG"; then
@@ -588,12 +639,12 @@ if one_reason "content-pattern" && ! grep -qE "odd-|name-파일|$SECRET_VALUE" "
 else
   bad "missing or unsafe secret diagnostic"
 fi
-manifest "$SRC/.git" > "$WORK/git-after" || exit 1
+manifest "$SRC" > "$WORK/git-after" || exit 1
 if [ "$rc" = 4 ] && ! git -C "$SRC" cat-file -e "$secret_oid" 2>/dev/null \
     && cmp -s "$WORK/git-before" "$WORK/git-after"; then
-  ok "blocked untracked blob absent and source Git files unchanged"
+  ok "blocked untracked blob absent and source files unchanged"
 else
-  bad "blocked snapshot left objects or changed Git files"
+  bad "blocked snapshot left objects or changed source files"
 fi
 after_secret_sha=$(git -C "$BARE" rev-parse "$WIP_REF")
 capture "$SRC" "$ROOT/after-secret.txt"
@@ -613,7 +664,7 @@ rm -f -- "$WEIRD_FILE"
 # 10. Invoking from a subdirectory still scans the repository top level.
 mkdir -p "$SRC/nested/deeper"
 printf 'secret = "%s"\n' "$SECRET_VALUE" > "$SRC/root-secret.py"
-PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$SRC/nested/deeper" origin >/dev/null
+PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$SRC/nested/deeper" origin >/dev/null 2> "$ERR"
 rc=$?
 if [ "$rc" = 4 ] && [ "$(git -C "$BARE" rev-parse "$WIP_REF")" = "$MIRROR_SHA" ]; then
   ok "subdirectory invocation scanned the repository root"
@@ -651,7 +702,7 @@ else
   bad "mirror or audit sources blocked"
 fi
 printf '%s\n' "PRIVATE"" KEY" >> "$SELF_SRC/tools/wip-mirror/wip-mirror.sh"
-PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$SELF_SRC" origin >/dev/null
+PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$SELF_SRC" origin >/dev/null 2> "$ERR"
 if [ "$?" = 4 ]; then
   ok "synthetic key marker in mirror source blocked"
 else
@@ -672,17 +723,21 @@ else
   bad "empty, large or binary blob blocked"
 fi
 
-for key_path in id_rsa id_ed25519 sub/id_rsa sub/id_ed25519; do
+for key_path in id_rsa id_ed25519 sub/id_rsa sub/id_ed25519 .env/item sub/.env/item sub/.envoy/item; do
   gate_bare=$(mktemp -d "$ROOT/key.XXXXXX") || exit 1
   git init -q --bare "$gate_bare" || exit 1
   git -C "$GATE_SRC" config remote.origin.url "$gate_bare" || exit 1
+  case "$key_path" in */*) mkdir -p "$GATE_SRC/${key_path%/*}" || exit 1 ;; esac
   printf 'harmless\n' > "$GATE_SRC/$key_path"
-  PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$GATE_SRC" origin >/dev/null
+  PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$GATE_SRC" origin >/dev/null 2> "$ERR"
   rc=$?
-  if [ "$rc" = 4 ] && refs=$(git -C "$gate_bare" for-each-ref) && [ -z "$refs" ]; then
-    ok "sensitive key name blocked with zero refs"
+  if [ "$key_path" = sub/.envoy/item ]; then
+    if [ "$rc" = 0 ]; then ok "directory with a similar name mirrored"
+    else bad "directory with a similar name blocked (exit $rc)"; fi
+  elif [ "$rc" = 4 ] && refs=$(git -C "$gate_bare" for-each-ref) && [ -z "$refs" ]; then
+    ok "sensitive path $key_path blocked with zero refs"
   else
-    bad "sensitive key name check failed (exit $rc)"
+    bad "sensitive path $key_path check failed (exit $rc)"
   fi
   rm -f -- "$GATE_SRC/$key_path"
 done
@@ -701,7 +756,7 @@ for stage in head grep; do
   git init -q --bare "$gate_bare" || exit 1
   git -C "$GATE_SRC" config remote.origin.url "$gate_bare" || exit 1
   PATH="$WORK/fail-$stage:$PATH" PADO_LOG="$WORK/$stage.log" PADO_TEST_APPROVED_REMOTE=1 \
-    bash "$MIRROR" "$GATE_SRC" origin >/dev/null
+    bash "$MIRROR" "$GATE_SRC" origin >/dev/null 2> "$ERR"
   rc=$?
   if [ "$rc" = 1 ] && refs=$(git -C "$gate_bare" for-each-ref) && [ -z "$refs" ] \
       && grep -q 'ERROR: LFS' "$WORK/$stage.log"; then
@@ -1072,7 +1127,7 @@ esac
 HOOK
 chmod +x "$CLEANUP_BARE/hooks/update"
 git -C "$CLEANUP_SRC" remote add origin "$CLEANUP_BARE"
-PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$CLEANUP_SRC" origin >/dev/null
+PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$CLEANUP_SRC" origin >/dev/null 2> "$ERR"
 rc=$?
 if [ "$rc" = 3 ] && [ -z "$(snapshot_ref "$CLEANUP_BARE")" ]; then
   ok "probe cleanup failure stopped before snapshot upload"
@@ -1141,7 +1196,7 @@ chmod +x "$LOOKUP_BIN/git" || exit 1
 PADO_REAL_GIT="$REAL_GIT" PADO_PUSH_STUB="$ROOT/bin/git" \
 PADO_PUSH_MARKER="$ROOT/lookup-push" PADO_FIRST_URL="$FIRST_BARE" \
 PADO_LOG="$ROOT/lookup.log" PADO_TEST_APPROVED_REMOTE=1 PATH="$LOOKUP_BIN:$PATH" \
-  bash "$MIRROR" "$REJECT_SRC" origin >/dev/null
+  bash "$MIRROR" "$REJECT_SRC" origin >/dev/null 2> "$ERR"
 if [ "$?" = 1 ] && [ ! -e "$ROOT/lookup-push" ] \
     && grep -q 'ERROR:' "$ROOT/lookup.log"; then
   ok "partial push URL lookup failed before any push"
@@ -1177,7 +1232,7 @@ check_approval() {
   rm -f "$marker" "$log"
   PADO_REAL_GIT="$REAL_GIT" PADO_PUSH_MARKER="$marker" PADO_LOG="$log" \
   GIT_CONFIG_GLOBAL="$APP_GLOBAL" PATH="${APP_BIN:+$APP_BIN:}$ROOT/bin:$PATH" \
-    bash "$MIRROR" "$APP_TREE" origin >/dev/null
+    bash "$MIRROR" "$APP_TREE" origin >/dev/null 2> "$ERR"
   rc=$?
   if [ "$rc" = "$1" ] && {
     [ "$rc" = 0 ] && [ -e "$marker" ] ||
@@ -1334,7 +1389,7 @@ git -C "$FILES_SRC" remote add origin "$FILES_BARE"
 for stage in -s update-index --cached; do
   PADO_FAIL_GIT_SUBCOMMAND="$stage" PADO_REAL_GIT="$REAL_GIT" PATH="$ENUM_BIN:$PATH" \
   PADO_LOG="$ROOT/enum-$stage.log" PADO_PUSH_MARKER="$ROOT/push-$stage" PADO_TEST_APPROVED_REMOTE=1 \
-    bash "$MIRROR" "$FILES_SRC" origin >/dev/null
+    bash "$MIRROR" "$FILES_SRC" origin >/dev/null 2> "$ERR"
   rc=$?
   files_enum_refs=$(git -C "$FILES_BARE" for-each-ref | wc -l | tr -d ' ')
   if [ "$rc" = 1 ] && [ "$files_enum_refs" = 0 ] && [ ! -e "$ROOT/push-$stage" ] \
@@ -1355,7 +1410,7 @@ PADO_FAIL_GIT_SUBCOMMAND="ls-tree" \
 PADO_REAL_GIT="$REAL_GIT" \
 PATH="$ENUM_BIN:$PATH" \
 PADO_TEST_APPROVED_REMOTE=1 \
-  bash "$MIRROR" "$TREE_SRC" origin >/dev/null
+  bash "$MIRROR" "$TREE_SRC" origin >/dev/null 2> "$ERR"
 rc=$?
 tree_enum_refs=$(git -C "$TREE_BARE" for-each-ref | wc -l | tr -d ' ')
 if [ "$rc" = 1 ] && [ "$tree_enum_refs" = 0 ]; then
@@ -1482,7 +1537,7 @@ HOOK
 chmod +x "$LFS_SRC/.git/hooks/pre-push"
 PADO_HOOK_MARKER="$LFS_HOOK_MARKER" \
 PADO_TEST_APPROVED_REMOTE=1 \
-  bash "$MIRROR" "$LFS_SRC" origin >/dev/null
+  bash "$MIRROR" "$LFS_SRC" origin >/dev/null 2> "$ERR"
 rc=$?
 lfs_refs=$(git -C "$LFS_BARE" for-each-ref | wc -l | tr -d ' ')
 if [ "$rc" = 4 ] && [ "$lfs_refs" = 0 ] && [ ! -e "$LFS_HOOK_MARKER" ]; then
@@ -1607,7 +1662,7 @@ chmod +x "$LEASE_BIN/git" || exit 1
 lease_mirror() {
   PADO_MODE="$1" PADO_SYNC="$sync_dir" PADO_LOG="$sync_dir/log" PADO_FAIL_URL="$MULTI_TWO" \
   PADO_REAL_GIT="$REAL_GIT" PATH="$LEASE_BIN:$PATH" PADO_TEST_APPROVED_REMOTE=1 \
-    bash "$MIRROR" "$2" origin
+    bash "$MIRROR" "$2" origin 2> "$sync_dir/stderr"
 }
 
 overlap() (
@@ -1708,7 +1763,7 @@ if [ "$?" = 1 ] && one_reason "1/2" && grep -qF 'destination 2' "$ERR" \
     && grep -qF "$(cat "$ERR")" "$WORK/partial.log" \
     && ! grep -qE 'multi-|hidden-' "$ERR" "$WORK/partial.log" \
     && [ "$(git -C "$MULTI_ONE" show "$multi_one_ref:tracked.txt")" = partial ] \
-    && [ "$(git -C "$MULTI_TWO" rev-parse "$multi_two_ref")" = "$next_sha" ] \
+    && [ "$(git -C "$MULTI_TWO" show-ref --verify --hash "$multi_two_ref")" = "$next_sha" ] \
     && [ "$(probe_ref_count "$MULTI_ONE")" = 0 ] && [ "$(probe_ref_count "$MULTI_TWO")" = 0 ]; then
   ok "second snapshot rejection reported partial success despite a nested repository"
 else

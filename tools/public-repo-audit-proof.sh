@@ -495,12 +495,18 @@ git -C "$PATH_HISTORY_REPO" rm -q .env
 git -C "$PATH_HISTORY_REPO" commit -qm delete-sensitive-path
 expect_failure "deleted reachable sensitive path blocked" "$PATH_HISTORY_REPO" "local-only path"
 
-ENV_DIR_REPO=$(clone_fixture env-directory)
-mkdir "$ENV_DIR_REPO/.env.d" || exit 1
-printf 'value\n' > "$ENV_DIR_REPO/.env.d/item"
-git -C "$ENV_DIR_REPO" add -f .env.d || exit 1
-git -C "$ENV_DIR_REPO" commit -qm env-directory || exit 1
-expect_failure "environment directory blocked" "$ENV_DIR_REPO" "local-only path"
+for env_dir in .env.d .env sub/.env sub/.envoy; do
+  ENV_DIR_REPO=$(clone_fixture "env-directory-${env_dir//\//-}")
+  mkdir -p "$ENV_DIR_REPO/$env_dir" || exit 1
+  printf 'value\n' > "$ENV_DIR_REPO/$env_dir/item"
+  git -C "$ENV_DIR_REPO" add -f "$env_dir" || exit 1
+  git -C "$ENV_DIR_REPO" commit -qm env-directory || exit 1
+  if [ "$env_dir" = sub/.envoy ]; then
+    expect_pass "directory with a similar name accepted" "$ENV_DIR_REPO"
+  else
+    expect_failure "environment directory $env_dir blocked" "$ENV_DIR_REPO" "local-only path"
+  fi
+done
 
 for history in unsafe safe; do
   source_repo=$PATH_HISTORY_REPO
