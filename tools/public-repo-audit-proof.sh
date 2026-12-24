@@ -274,5 +274,29 @@ tree_oid=$(printf '100644 blob %s\t.env\0' "$tree_blob" | git -C "$TREE_TAG_REPO
 git -C "$TREE_TAG_REPO" tag tree-only "$tree_oid"
 expect_block "tree-only tag sensitive path blocked" "$TREE_TAG_REPO"
 
+RESULT_REPO=$(clone_fixture xcresult)
+mkdir -p "$RESULT_REPO/A.xcresult"
+printf 'fixture\n' > "$RESULT_REPO/A.xcresult/Info.plist"
+git -C "$RESULT_REPO" add -f A.xcresult
+git -C "$RESULT_REPO" commit -qm add-bundle
+expect_block "root xcresult bundle blocked" "$RESULT_REPO"
+git -C "$RESULT_REPO" rm -qr A.xcresult
+git -C "$RESULT_REPO" commit -qm delete-bundle
+expect_block "deleted xcresult bundle blocked" "$RESULT_REPO"
+
+NESTED_REPO=$(clone_fixture nested-result)
+mkdir -p "$NESTED_REPO/nested/A.xcresult/Data"
+printf 'fixture\n' > "$NESTED_REPO/nested/A.xcresult/Data/item"
+git -C "$NESTED_REPO" add -f nested
+git -C "$NESTED_REPO" commit -qm nested-bundle
+expect_block "nested xcresult bundle blocked" "$NESTED_REPO"
+
+EXAMPLE_REPO=$(clone_fixture example-result)
+mkdir -p "$EXAMPLE_REPO/A.xcresult-example"
+printf 'fixture\n' > "$EXAMPLE_REPO/A.xcresult-example/file"
+git -C "$EXAMPLE_REPO" add -f A.xcresult-example
+git -C "$EXAMPLE_REPO" commit -qm example
+expect_pass "xcresult-example directory allowed" "$EXAMPLE_REPO"
+
 printf '\nRESULT: PASS=%s FAIL=%s\n' "$PASS" "$FAIL"
 [ "$FAIL" = 0 ]
