@@ -14,8 +14,32 @@ else
   START_DIR=$SCRIPT_DIR
 fi
 
+# Clear repository overrides before Git runs. Keep transport and auth settings.
+unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_INDEX_FILE \
+  GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH GIT_NAMESPACE \
+  GIT_GRAFT_FILE GIT_SHALLOW_FILE GIT_REPLACE_REF_BASE GIT_NO_REPLACE_OBJECTS \
+  GIT_PREFIX GIT_CONFIG GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM
+
+# Injected settings can also redirect the repository. File-based settings are
+# the repository's own business, and a missing path is reported below.
+layout=$(git -C "$START_DIR" config --show-scope --name-only --get-regexp \
+  '^core\.(worktree|bare)$' 2>/dev/null)
+while IFS= read -r setting; do
+  case "$setting" in
+    command[[:space:]]*)
+      printf 'PUBLIC-AUDIT FAIL: injected Git settings override the repository layout\n' >&2
+      exit 1
+      ;;
+  esac
+done <<< "$layout"
+
 ROOT=$(git -C "$START_DIR" rev-parse --show-toplevel 2>/dev/null) || exit 1
 cd "$ROOT" || exit 1
+
+if ! shallow=$(git rev-parse --is-shallow-repository 2>/dev/null) || [ "$shallow" != false ]; then
+  printf 'PUBLIC-AUDIT FAIL: cannot audit shallow or unverified history. Fetch full history with git fetch --unshallow.\n' >&2
+  exit 1
+fi
 
 TMP_WORK=$(mktemp -d "${TMPDIR:-/tmp}/pado-public-audit.XXXXXX") || exit 1
 trap 'rm -rf -- "$TMP_WORK"' EXIT
@@ -116,7 +140,8 @@ is_allowed_github_pr_merge_author() {
 MAC_HOME="/""Users/"
 LINUX_HOME="/""home/"
 WINDOWS_HOME='[A-Za-z]:\\'"Users"'\\'
-PERSONAL_PATH_PATTERN="(${MAC_HOME}[^/[:space:][][^/[:space:]]*|${LINUX_HOME}[^/[:space:][][^/[:space:]]*|${WINDOWS_HOME}[^\\[:space:][][^\\[:space:]]*)"
+WINDOWS_PATH_PATTERN="${WINDOWS_HOME}[^\\[:space:][][^\\[:space:]]*"
+PERSONAL_PATH_PATTERN="(${MAC_HOME}[^/[:space:][][^/[:space:]]*|${LINUX_HOME}[^/[:space:][][^/[:space:]]*|$WINDOWS_PATH_PATTERN)"
 
 AWS_PREFIX="AK""IA"
 GH_PREFIX="gh""p_"
@@ -127,9 +152,82 @@ PRIVATE_KEY_WORDS="PRIVATE"" KEY"
 CREDENTIAL_PATTERN="(${AWS_PREFIX}[0-9A-Z]{16}|${GH_PREFIX}[A-Za-z0-9]{20,}|${OPENAI_PREFIX}[A-Za-z0-9_-]{20,}|${GOOGLE_PREFIX}[A-Za-z0-9_-]{10,}|${SLACK_PREFIX}[baprs]-[A-Za-z0-9-]{10,}|BEGIN [A-Z ]*${PRIVATE_KEY_WORDS})"
 EMAIL_PATTERN='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
 
+scan_pattern() {
+  LC_ALL=C grep -a -qE "$1" "$2" 2>/dev/null
+  case "$?" in
+    0) fail_object "$object_id" "$object_type" "$3" ;;
+    1) ;;
+    *) fail_scan "$object_id" "$object_type" ;;
+  esac
+}
+
+scan_emails() {
+  local emails email
+  emails=$(LC_ALL=C grep -a -Eo "$EMAIL_PATTERN" "$1" 2>/dev/null)
+  case "$?" in
+    0|1) ;;
+    *) fail_scan "$object_id" "$object_type" ;;
+  esac
+  for email in $emails; do
+    case "$email" in
+      git@github.com|*@users.noreply.github.com|noreply@github.com|noreply@anthropic.com|noreply@openai.com) ;;
+      *) fail_object "$object_id" "$object_type" "non-noreply-email" ;;
+    esac
+  done
+}
+
+scan_tree() {
+  local LC_ALL=C entry path names="$TMP_WORK/names"
+  # Each subtree is itself a reachable object. Read its direct entries once.
+  if ! git ls-tree -z --full-tree "$object_id" > "$TMP_WORK/tree" 2>/dev/null; then
+    fail_scan "$object_id" tree
+    return
+  fi
+  while IFS= read -r -d '' entry; do
+    path=${entry#*$'\t'}
+    printf '%s\n' "$path" || { fail_scan "$object_id" tree; return; }
+    case "$entry" in '040000 tree '*) path="$path/" ;; esac
+    case "$path" in
+      PLANS/|RESEARCH/|.pado-local/|*.xcresult/|.env.*/) fail_path_once "$object_id" ;;
+      tools/)
+        # Only this rule spans multiple directory components.
+        if ! git ls-tree -d -z --full-tree "$object_id" -- tools/wip-mirror/run \
+            > "$TMP_WORK/run-tree" 2>/dev/null; then
+          fail_scan "$object_id" tree
+        elif [ -s "$TMP_WORK/run-tree" ]; then
+          fail_path_once "$object_id"
+        fi ;;
+      */) ;;
+      *.log|*.pem|*.key|*.p12|*.mobileprovision|*.xcresult|.DS_Store|.env|.env.*)
+        fail_path_once "$object_id" ;;
+    esac
+  done < "$TMP_WORK/tree" > "$names" || { fail_scan "$object_id" tree; return; }
+
+  # Only a Windows absolute path can appear inside a single Git name.
+  scan_pattern "$WINDOWS_PATH_PATTERN" "$names" personal-path
+  scan_pattern "$CREDENTIAL_PATTERN" "$names" credential-pattern
+  scan_emails "$names"
+}
+
+validate_types() {
+  local oid row
+  while IFS= read -r oid; do
+    IFS= read -r row <&3 || return 1
+    case "$row" in
+      "$oid tree"|"$oid blob"|"$oid commit"|"$oid tag") ;;
+      *) return 1 ;;
+    esac
+  done < "$OBJECTS"
+  # Reject extra rows, including an unterminated tail.
+  if IFS= read -r row <&3 || [ -n "$row" ]; then
+    return 1
+  fi
+}
+
 OBJECTS="$TMP_WORK/objects"
+TYPES="$TMP_WORK/types"
 OBJECTS_UNSORTED="$TMP_WORK/objects-unsorted"
-if ! git rev-list --objects --all --no-object-names > "$OBJECTS_UNSORTED"; then
+if ! git rev-list --objects --all --no-object-names > "$OBJECTS_UNSORTED" 2>/dev/null; then
   printf 'PUBLIC-AUDIT FAIL: could not enumerate reachable objects\n' >&2
   exit 1
 fi
@@ -137,57 +235,28 @@ if ! sort -u "$OBJECTS_UNSORTED" > "$OBJECTS"; then
   printf 'PUBLIC-AUDIT FAIL: could not prepare reachable object list\n' >&2
   exit 1
 fi
+if ! git cat-file --batch-check='%(objectname) %(objecttype)' < "$OBJECTS" > "$TYPES" 2>/dev/null \
+    || ! validate_types 3< "$TYPES"; then
+  printf 'PUBLIC-AUDIT FAIL: could not verify reachable object types\n' >&2
+  exit 1
+fi
 
 # Object policy: inspect paths from every reachable tree, including tree-only
 # tags, and raw bytes from blobs, commits, and annotated tags.
-while IFS= read -r object_id; do
-  [ -n "$object_id" ] || continue
-  object_type=$(git cat-file -t "$object_id" 2>/dev/null) || {
-    fail_scan "$object_id" "object"
+while read -r object_id object_type; do
+  if [ "$object_type" = tree ]; then
+    scan_tree
     continue
-  }
-  case "$object_type" in
-    tree)
-      TREE_FILE="$TMP_WORK/tree"
-      if ! git ls-tree -r -z --full-tree "$object_id" > "$TREE_FILE"; then
-        fail_scan "$object_id" "$object_type"
-        continue
-      fi
-      while IFS= read -r -d '' entry; do
-        path=${entry#*$'\t'}
-        case "$path" in
-          PLANS/*|RESEARCH/*|.pado-local/*|tools/wip-mirror/run/*|*.log|*.pem|*.key|*.p12|*.mobileprovision|*.xcresult|*/.DS_Store|.DS_Store|.env|.env.*|*/.env|*/.env.*)
-            fail_path_once "$object_id"
-            ;;
-        esac
-      done < "$TREE_FILE"
-      continue
-      ;;
-    blob|commit|tag) ;;
-    *) continue ;;
-  esac
+  fi
 
   OBJECT_FILE="$TMP_WORK/object"
-  if ! git cat-file "$object_type" "$object_id" > "$OBJECT_FILE"; then
+  if ! git cat-file "$object_type" "$object_id" > "$OBJECT_FILE" 2>/dev/null; then
     fail_scan "$object_id" "$object_type"
     continue
   fi
 
-  LC_ALL=C grep -a -qE "$PERSONAL_PATH_PATTERN" "$OBJECT_FILE"
-  grep_rc=$?
-  case "$grep_rc" in
-    0) fail_object "$object_id" "$object_type" "personal-path" ;;
-    1) ;;
-    *) fail_scan "$object_id" "$object_type" ;;
-  esac
-
-  LC_ALL=C grep -a -qE "$CREDENTIAL_PATTERN" "$OBJECT_FILE"
-  grep_rc=$?
-  case "$grep_rc" in
-    0) fail_object "$object_id" "$object_type" "credential-pattern" ;;
-    1) ;;
-    *) fail_scan "$object_id" "$object_type" ;;
-  esac
+  scan_pattern "$PERSONAL_PATH_PATTERN" "$OBJECT_FILE" personal-path
+  scan_pattern "$CREDENTIAL_PATTERN" "$OBJECT_FILE" credential-pattern
 
   EMAIL_FILE="$OBJECT_FILE"
   if [ "$object_type" = "commit" ] \
@@ -200,19 +269,8 @@ while IFS= read -r object_id; do
     fi
   fi
 
-  emails=$(LC_ALL=C grep -a -Eo "$EMAIL_PATTERN" "$EMAIL_FILE")
-  grep_rc=$?
-  case "$grep_rc" in
-    0|1) ;;
-    *) fail_scan "$object_id" "$object_type" ;;
-  esac
-  for email in $emails; do
-    case "$email" in
-      git@github.com|*@users.noreply.github.com|noreply@github.com|noreply@anthropic.com|noreply@openai.com) ;;
-      *) fail_object "$object_id" "$object_type" "non-noreply-email" ;;
-    esac
-  done
-done < "$OBJECTS"
+  scan_emails "$EMAIL_FILE"
+done < "$TYPES"
 
 if [ "$FAIL" = 0 ]; then
   printf 'PUBLIC-AUDIT PASS: all reachable Git paths, objects, and metadata are public-safe\n'
