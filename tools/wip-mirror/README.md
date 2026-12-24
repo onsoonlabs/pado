@@ -65,6 +65,16 @@ file collection. If an overlapping run updates it first, the stale push fails
 and you can rerun the mirror. Ordinary branch listings and clones do not fetch
 it automatically.
 
+There is one latest snapshot per destination, host name and branch name. Two
+clones on the same computer, or on computers with the same host name,
+replace each other's snapshot if they use the same destination and branch
+name, even when they run one after the other. To keep both, give them
+different branch names or approved destinations.
+
+Anyone who can read the destination can see the host and branch names in the
+ref. When reporting a problem in public, remove URLs, ref names and any file
+path shown on stderr.
+
 Before the first commit the ref still uses the branch name. Detached
 worktrees at the same commit get separate refs. From the original worktree
 at that commit, compute the last component with:
@@ -85,17 +95,21 @@ moves. Older `detached-<12-digit-HEAD>` refs stay in place. See
 
 Mirroring requires Git and GitHub CLI (`gh`) signed in to GitHub. Check
 `gh auth status` and make sure Git can authenticate to the destination.
-Review the effective destination first:
+Run every command in this section from the root of your Pado clone. Set the
+repository to back up once, then review its effective destination:
 
 ```sh
-git remote get-url --push --all origin
+repo='<path-to-the-repository-to-back-up>'
+remote=origin
+git -C "$repo" remote get-url --push --all "$remote"
 ```
 
+If a URL contains a password or token, remove it from the remote first.
 After independently confirming that each URL is an acceptable private GitHub
-destination, approve each exact URL in the source repository:
+destination, approve each exact URL in the same repository:
 
 ```sh
-git config --local --add pado.approvedRemote '<exact-push-url>'
+git -C "$repo" config --local --add pado.approvedRemote '<exact-push-url>'
 ```
 
 Only approvals in the source repository's local configuration count.
@@ -104,7 +118,7 @@ The mirror stops before any push if Git rewrites an approved URL again for push 
 Then run:
 
 ```sh
-./wip-mirror.sh <repo-path> [remote-name]
+bash tools/wip-mirror/wip-mirror.sh "$repo" "$remote"
 ```
 
 Keep `TMPDIR` and the parent of `PADO_LOG` outside the source worktree, its
@@ -226,9 +240,14 @@ cannot be recovered.
 
 ## Offline proof
 
+From the root of your Pado clone:
+
 ```sh
-./proof.sh
+bash tools/wip-mirror/proof.sh
 ```
+
+It needs Bash and a Git that supports `git show-ref --exists`, but no GitHub
+sign-in.
 
 Each invocation creates a temporary directory with a copy of `wip-mirror.sh`,
 a `run/` directory for synthetic fixtures, and a sibling `run-outside.git` to
