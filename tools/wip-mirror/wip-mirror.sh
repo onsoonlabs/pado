@@ -256,6 +256,8 @@ git check-ref-format "$WIP_REF" >/dev/null 2>&1 \
 OUTBOUND_REPO="$TMP_WORK/outbound.git"
 OUTBOUND_PACK="$TMP_WORK/outbound.pack"
 git init -q --bare --template= "$OUTBOUND_REPO" 2>/dev/null || storage_error "could not initialize outbound repository"
+git -C "$OUTBOUND_REPO" config --local core.hooksPath /dev/null 2>/dev/null \
+  || storage_error "could not disable outbound hooks"
 
 # Compare complete output, including trailing newlines, before contacting Git remotes.
 check_resolution() {
@@ -267,9 +269,18 @@ probe_remote="pado-check-$$-$RANDOM"
 # Some Git versions require a local remote entry before accepting a -c URL.
 git -C "$OUTBOUND_REPO" config --local "remote.$probe_remote.skipDefaultUpdate" true 2>/dev/null \
   || finish 3 "could not prepare outbound URL check" "Check temporary storage and Git configuration."
+confirm_push_url() {
+  local push_url=$1
+  check_resolution -c "remote.$probe_remote.url=$push_url" remote get-url --push --all "$probe_remote"
+}
+confirm_push_urls() {
+  for push_url in "${PUSH_URLS[@]}"; do
+    confirm_push_url "$push_url" \
+      || finish 3 "outbound push URL could not be confirmed" "Check Git URL rewrites."
+  done
+}
+confirm_push_urls
 for push_url in "${PUSH_URLS[@]}"; do
-  check_resolution -c "remote.$probe_remote.url=$push_url" remote get-url --push --all "$probe_remote" \
-    || finish 3 "outbound push URL could not be confirmed" "Check Git URL rewrites."
   check_resolution ls-remote --get-url "$push_url" \
     || finish 3 "outbound fetch URL could not be confirmed" "Check Git URL rewrites."
 done
@@ -447,12 +458,16 @@ git -C "$OUTBOUND_REPO" update-ref "$WIP_REF" "$SNAPSHOT_COMMIT" 2>/dev/null || 
   finish 1 "could not prepare outbound snapshot ref" "Check temporary storage and ref permissions."
 }
 
+# Git settings may change while files are collected. Every write must follow a
+# fresh check that Git still resolves the approved URL to itself.
 push_exact() {
   destination=$1
   refspec=$2
+  confirm_push_url "$destination" || return 1
   git -C "$OUTBOUND_REPO" push --no-verify -q "$destination" "$refspec" 2>/dev/null
 }
 
+confirm_push_urls
 PROBED_URLS=()
 for push_url in "${PUSH_URLS[@]}"; do
   if ! push_exact "$push_url" "$PROBE_COMMIT:$PROBE"; then
@@ -485,6 +500,8 @@ for i in "${!PUSH_URLS[@]}"; do
   if [ "$current_head" != "$HEAD_SHA" ] || [ "$current_branch" != "$BRANCH" ]; then
     push_error "source HEAD or branch changed before snapshot push" "Retry with a stable worktree."
   fi
+  confirm_push_url "${PUSH_URLS[$i]}" \
+    || push_error "outbound push URL changed before snapshot push" "Check Git URL rewrites."
   if ! git -C "$OUTBOUND_REPO" push --no-verify -q \
       "--force-with-lease=$WIP_REF:${EXPECTED_OIDS[$i]}" \
       "${PUSH_URLS[$i]}" "$WIP_REF*:$WIP_REF*" 2>/dev/null; then

@@ -867,6 +867,89 @@ for rewrite in insteadOf pushInsteadOf; do
   check_approval 3 "chained $rewrite refused before push"
 done
 
+# Rewrites added while the snapshot is built must still block the first write.
+mkdir "$ROOT/late-bin" || exit 1
+cat > "$ROOT/late-bin/git" <<'STUB'
+#!/bin/bash
+"$PADO_PUSH_STUB" "$@"
+rc=$?
+case " $* " in
+  *" index-pack "*)
+    "$PADO_REAL_GIT" config --file "$GIT_CONFIG_GLOBAL" "url.https://other.invalid/.$PADO_REWRITE" "$PADO_PREFIX" ;;
+esac
+exit "$rc"
+STUB
+chmod +x "$ROOT/late-bin/git" || exit 1
+git -C "$APP_SRC" remote set-url origin "$APP_URL" || exit 1
+git -C "$APP_SRC" config --replace-all pado.approvedRemote "$APP_URL" || exit 1
+for rewrite in insteadOf pushInsteadOf; do
+  : > "$APP_GLOBAL"
+  APP_BIN="$ROOT/late-bin" PADO_PUSH_STUB="$ROOT/bin/git" PADO_REWRITE="$rewrite" PADO_PREFIX=https://github.com/ \
+    check_approval 3 "$rewrite added during collection refused before push" "push URL could not be confirmed"
+done
+
+# A rewrite between writes must not redirect the remaining ones. The global
+# hook would also delete the temporary snapshot ref if outbound hooks ran.
+LATE_SRC="$ROOT/late-src"
+LATE_BARE="$ROOT/late.git"
+LATE_OTHER="$ROOT/late-other.git"
+LATE_GLOBAL="$ROOT/late-global"
+init_committed_repo "$LATE_SRC"
+git init -q --bare "$LATE_BARE" || exit 1
+git init -q --bare "$LATE_OTHER" || exit 1
+git -C "$LATE_SRC" remote add origin "$LATE_BARE" || exit 1
+mkdir "$ROOT/late-push-bin" "$ROOT/late-hooks" || exit 1
+cat > "$ROOT/late-hooks/reference-transaction" <<'HOOK'
+#!/bin/sh
+case "$1 $(git rev-parse --absolute-git-dir)" in
+  "committed "*/outbound.git)
+    git for-each-ref --format='delete %(refname)' refs/pado-wip | git -c core.hooksPath=/dev/null update-ref --stdin ;;
+esac
+HOOK
+cat > "$ROOT/late-push-bin/git" <<'STUB'
+#!/bin/bash
+"$PADO_REAL_GIT" "$@"
+rc=$?
+if [ "$3" = push ]; then
+  echo push >> "$PADO_PUSHES"
+  if [ "$(wc -l < "$PADO_PUSHES")" -eq "$PADO_AFTER" ]; then
+    "$PADO_REAL_GIT" config --file "$GIT_CONFIG_GLOBAL" "url.$PADO_OTHER.pushInsteadOf" "$PADO_TARGET"
+  fi
+fi
+exit "$rc"
+STUB
+chmod +x "$ROOT/late-push-bin/git" "$ROOT/late-hooks/reference-transaction" || exit 1
+late_mirror() {
+  : > "$ROOT/late-pushes"
+  printf '[core]\n\thooksPath = "%s"\n' "$ROOT/late-hooks" > "$LATE_GLOBAL"
+  PADO_REAL_GIT="$REAL_GIT" PADO_PUSHES="$ROOT/late-pushes" PADO_AFTER="$1" PADO_OTHER="$LATE_OTHER" \
+  PADO_TARGET="$LATE_BARE" GIT_CONFIG_GLOBAL="$LATE_GLOBAL" PADO_TEST_APPROVED_REMOTE=1 \
+    PATH="$ROOT/late-push-bin:$PATH" bash "$MIRROR" "$LATE_SRC" > "$OUT" 2> "$ERR"
+}
+late_mirror 1
+if [ "$?" = 3 ] && one_reason "probe cleanup failed" && [ -z "$(git -C "$LATE_OTHER" for-each-ref)" ] \
+    && [ -z "$(snapshot_ref "$LATE_BARE")" ]; then
+  ok "rewrite after the probe stopped the snapshot"
+else
+  bad "rewrite after the probe redirected or sent a snapshot"
+fi
+late_mirror 2
+if [ "$?" = 1 ] && one_reason "0/1 updated" && [ -z "$(git -C "$LATE_OTHER" for-each-ref)" ] \
+    && [ -z "$(snapshot_ref "$LATE_BARE")" ]; then
+  ok "rewrite before the snapshot push refused"
+else
+  bad "rewrite before the snapshot push was followed"
+fi
+late_mirror 0
+rc=$?
+late_ref=$(snapshot_ref "$LATE_BARE")
+if [ "$rc" = 0 ] && [ -n "$late_ref" ] \
+    && [ "$(git -C "$LATE_BARE" rev-parse "$late_ref")" = "$(cat "$OUT")" ]; then
+  ok "global reference hook cannot drop the outbound snapshot"
+else
+  bad "success reported without the snapshot (exit $rc)"
+fi
+
 # 20. Index and candidate enumeration errors stop before any remote write.
 ENUM_BIN="$ROOT/enum-bin"
 mkdir -p "$ENUM_BIN"
