@@ -13,8 +13,7 @@ stash. It is an early, manually invoked proof—not an installable Pado product.
 - Snapshots use working tree contents for modified, staged, and untracked files.
   Ignored files staged with `git add -f` are included. Ignored files removed
   from the index with `git rm --cached` are excluded.
-- Restore is a manual fetch and checkout into an empty repository or disposable
-  worktree.
+- Restore is a manual fetch and checkout into an empty repository.
 
 Scheduling, repository discovery, retention, quota validation, organization
 policy validation, and a restore command are not implemented.
@@ -58,6 +57,8 @@ it automatically.
 
 ## Use
 
+Mirroring requires Git and GitHub CLI (`gh`) signed in to GitHub. Check
+`gh auth status` and make sure Git can authenticate to the destination.
 Review the effective destination first:
 
 ```sh
@@ -86,19 +87,82 @@ An existing log must be a regular file with one hard link and cannot be a
 symlink. Logs use mode `600`. Without `PADO_LOG`, the mirror creates a log
 in `TMPDIR` (default `/tmp`).
 
-Exit codes are `0` for mirrored, `3` for a failed safety precondition, `4` for
-the secret gate, and `1` for another error.
+## Results and troubleshooting
+
+Exit `0` means the snapshot was mirrored. Exit `5` means it was mirrored
+with nested repository contents omitted. Both print the snapshot SHA on
+stdout. All failures leave stdout empty. A warning or failure sends one
+line to stderr and, once the log is safe to open, to the log.
+
+| Exit | Reason | Next step |
+| --- | --- | --- |
+| 1 | Repository or remote unavailable | Check the worktree path, remote name and push URLs. |
+| 1 | Log, temporary storage or snapshot build error | Check permissions, free space, the source index and nested repository HEADs. |
+| 1 | Source changed or snapshot push failed | Compare remote refs, check write access and retry with the source stable. |
+| 3 | Missing approval or URL mismatch | Verify every effective push URL, check Git URL rewrites and approve each exact URL locally. |
+| 3 | GitHub access or privacy check failed | Check the signed-in account, private visibility and push permission. Remove credentials from URLs. |
+| 3 | Ref lookup, write probe or cleanup failed | Check Git authentication and permission to read, create and delete custom refs. Inspect leftover probes before removing them. |
+| 4 | Secret gate blocked a filename, content pattern, filter or LFS pointer | Review candidates locally and exclude blocked data. Back up external payloads separately. |
+| 5 | Nested repository contents omitted | Locate the repositories below and mirror each separately. |
+
+Snapshot pushes stop at the first failure. For example, `destination 2
+(1/2 updated)` means the first push stands and the second failed. A push
+failure takes precedence over the nested repository warning.
+
+### Find omitted repositories
+
+Even a clean submodule contributes only a commit ID (mode `160000`).
+After restoring, list these entries locally with
+`git ls-tree -r HEAD | grep '^160000 '`. The parent snapshot cannot
+restore their files or uncommitted edits.
+
+An untracked nested repository without a commit has no ID to record.
+Its whole directory is skipped. From the original worktree root, use Bash
+to list those directories locally while the source is still available:
+
+```bash
+git ls-files --others --exclude-standard -z |
+  while IFS= read -r -d '' path; do
+    if [[ "$path" = */ ]] && ! git -C "$path" rev-parse --verify -q HEAD >/dev/null; then
+      printf '%q\n' "$path"
+    fi
+  done
+```
 
 ## Restore
 
-Use an empty repository or disposable worktree so restoration cannot overwrite
-active work:
+Confirm the approved **push URL** used for the backup. The remote's fetch
+URL may point elsewhere. If the source is available, compare these lists
+there (replace `origin` with the remote used):
 
 ```sh
-git fetch <remote> 'refs/pado-wip/<host>/<branch>'
-git checkout FETCH_HEAD
+git remote get-url --push --all origin
+git config --local --get-all pado.approvedRemote
 ```
 
+Otherwise use the approved URL from your records. Any updated destination
+works. After a partial failure, compare the listed SHAs across destinations
+to find the copy you need.
+
+```sh
+push_url='<approved-push-url>'
+git ls-remote --refs "$push_url" 'refs/pado-wip/*'
+```
+
+Copy the full ref from the second column. Skip everything under
+`refs/pado-wip/_probe/`. From a safe location, create a new directory
+for the empty repository and fetch just that ref:
+
+```sh
+ref='refs/pado-wip/<host>/<branch>'
+git init -q recovered
+cd recovered
+git fetch "$push_url" "$ref"
+git checkout --detach FETCH_HEAD
+git rev-parse HEAD
+```
+
+Compare HEAD with the SHA printed by the mirror if you have it.
 Git preserves file contents and executable bits. It does not preserve mtimes,
 extended attributes, ACLs, or untracked ignored files.
 
@@ -119,6 +183,8 @@ both `gh` and `git push` and fail on any push attempt. The checks cover:
 - unknown/public/unapproved destinations and mismatched push URLs;
 - a test bypass restricted to the local harness;
 - source state invariance and byte-identical content restoration;
+- restore from a separate push URL, partial push failures and redacted diagnostics;
+- clean and dirty submodules and untracked repositories with and without commits;
 - ignored, staged, untracked, unusual-name, and subdirectory cases;
 - exact-tree secret blocking without value logging;
 - external-filter and Git LFS rejection before hooks or remote writes;

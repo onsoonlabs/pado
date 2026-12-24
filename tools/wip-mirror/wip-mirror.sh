@@ -4,17 +4,34 @@
 # Usage: wip-mirror.sh <repo-path> [remote-name]   (defaults to "origin")
 #
 # Exit codes: 0 mirrored / 3 precondition stop / 4 secret gate / 1 other error
+#             5 mirrored without nested repository contents
 set -u
 
 umask 077
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 1
-[ -n "${1:-}" ] || exit 1
+# Only explicit diagnostics and the snapshot SHA may reach the caller.
+exec 4>&2 5>&1 >/dev/null 2>&1
+log_ready=0
+log() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" 2>/dev/null >> "$LOG"; }
+finish() {
+  local label message
+  case "$1" in
+    1) label="ERROR" ;;
+    3) label="PRECONDITION FAIL-CLOSED" ;;
+    4) label="SECRET GATE" ;;
+    5) label="WARNING" ;;
+  esac
+  message="$label: $2. $3"
+  [ "$log_ready" = 0 ] || log "$message"
+  printf '%s\n' "$message" >&4
+  exit "$1"
+}
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) \
+  || finish 1 "script directory unavailable" "Check installation permissions."
+[ -n "${1:-}" ] || finish 1 "missing repository" "Supply a Git worktree path."
 REPO_INPUT=$1
 REMOTE="${2:-origin}"
-
-log() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" 2>/dev/null >> "$LOG"; }
-stop() { log "PRECONDITION FAIL-CLOSED: $1"; exit 3; }
 
 # Clear repository overrides before Git runs. Keep transport and auth settings.
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_INDEX_FILE \
@@ -34,8 +51,9 @@ esac
 IFS=$'\n' read -r -d '' REPO SOURCE_GIT COMMON_GIT extra < <(
   git -C "$REPO_INPUT" rev-parse --path-format=absolute --show-toplevel \
     --absolute-git-dir --git-common-dir 2>/dev/null && printf '\0'
-) || exit 1
-[ -z "$extra" ] && [ -d "$REPO" ] && [ -d "$SOURCE_GIT" ] && [ -d "$COMMON_GIT" ] || exit 1
+) || finish 1 "repository discovery failed" "Check the worktree path and Git installation."
+[ -z "$extra" ] && [ -d "$REPO" ] && [ -d "$SOURCE_GIT" ] && [ -d "$COMMON_GIT" ] \
+  || finish 1 "invalid repository layout" "Check the worktree and Git directories."
 
 canonical_directory() {
   (CDPATH= cd -P -- "$1" 2>/dev/null && pwd -P)
@@ -57,33 +75,35 @@ outside_source() {
   printf '%s\n' "$path"
 }
 
-TMPDIR=$(outside_source "${TMPDIR:-/tmp}") || exit 1
+log_error() { finish 1 "unsafe or inaccessible log" "Choose a fresh writable log outside the repository."; }
+TMPDIR=$(outside_source "${TMPDIR:-/tmp}") \
+  || finish 1 "unsafe or inaccessible temporary directory" "Set TMPDIR outside the repository."
 export TMPDIR
 if [ -n "${PADO_LOG:-}" ]; then
   case "$PADO_LOG" in
     */*) parent=${PADO_LOG%/*}/. ;;
     *) parent=. ;;
   esac
-  log_dir=$(outside_source "$parent") || exit 1
+  log_dir=$(outside_source "$parent") || log_error
   LOG="$log_dir/${PADO_LOG##*/}"
-  [ ! -L "$LOG" ] || exit 1
+  [ ! -L "$LOG" ] || log_error
   if [ -e "$LOG" ]; then
-    [ -f "$LOG" ] || exit 1
-    links=$(stat -f %l "$LOG" 2>/dev/null) || links=$(stat -c %h "$LOG" 2>/dev/null) || exit 1
-    [ "$links" = 1 ] || exit 1
+    [ -f "$LOG" ] || log_error
+    links=$(stat -f %l "$LOG" 2>/dev/null) || links=$(stat -c %h "$LOG" 2>/dev/null) || log_error
+    [ "$links" = 1 ] || log_error
   fi
-  : 2>/dev/null >> "$LOG" || exit 1
-  chmod 600 "$LOG" 2>/dev/null || exit 1
+  : 2>/dev/null >> "$LOG" || log_error
+  chmod 600 "$LOG" 2>/dev/null || log_error
 else
-  LOG=$(mktemp "$TMPDIR/pado-wip-mirror.XXXXXX" 2>/dev/null) || exit 1
+  LOG=$(mktemp "$TMPDIR/pado-wip-mirror.XXXXXX" 2>/dev/null) || log_error
 fi
-[ -z "$layout" ] || stop "injected Git settings override the repository layout"
+log_ready=1
+[ -z "$layout" ] || finish 3 "injected Git settings override the repository layout" "Clear Git layout overrides and retry."
 
 # A remote may have multiple push URLs, and Git writes to every configured
 # pushurl. Validate the effective push destinations, never only the fetch URL.
 push_urls_output=$(git -C "$REPO" remote get-url --push --all "$REMOTE" 2>/dev/null) || {
-  log "ERROR: push URL lookup failed"
-  exit 1
+  finish 1 "push URL lookup failed" "Check the remote name and push configuration."
 }
 PUSH_URLS=()
 while IFS= read -r url; do
@@ -91,8 +111,7 @@ while IFS= read -r url; do
 done <<< "$push_urls_output"
 
 [ "${#PUSH_URLS[@]}" -gt 0 ] || {
-  log "ERROR: remote not found or has no push URL"
-  exit 1
+  finish 1 "remote not found or has no push URL" "Configure a push URL."
 }
 
 contains_control_char() {
@@ -154,16 +173,16 @@ is_explicitly_approved() {
   statuses=("${PIPESTATUS[@]}")
   case "${statuses[0]}" in
     0) return "${statuses[1]}" ;;
-    1) stop "no local approval configured; no snapshot push" ;;
-    *) stop "local approval lookup failed; no snapshot push" ;;
+    1) finish 3 "no local approval configured" "Verify and approve each private push URL locally." ;;
+    *) finish 3 "local approval lookup failed" "Check local Git configuration permissions." ;;
   esac
 }
 
 for push_url in "${PUSH_URLS[@]}"; do
   contains_control_char "$push_url" \
-    && stop "push URL contains unsupported control characters; no snapshot push"
+    && finish 3 "push URL contains unsupported control characters" "Configure a single-line push URL."
   contains_http_userinfo "$push_url" \
-    && stop "credential-bearing HTTP push URLs are unsupported; no snapshot push"
+    && finish 3 "credential-bearing HTTP push URLs are unsupported" "Remove embedded credentials and use a credential helper."
 
   if is_harness_remote "$push_url"; then
     log "PRECONDITION: approved local proof-harness destination"
@@ -171,36 +190,37 @@ for push_url in "${PUSH_URLS[@]}"; do
   fi
 
   owner_repo=$(github_owner_repo "$push_url") \
-    || stop "effective push destination is not a supported GitHub URL; no snapshot push"
+    || finish 3 "effective push destination is not a supported GitHub URL" "Choose a private GitHub destination."
   command -v gh >/dev/null 2>&1 \
-    || stop "GitHub CLI unavailable; destination safety is undetermined; no snapshot push"
+    || finish 3 "GitHub CLI unavailable" "Install GitHub CLI and sign in."
 
   api_result=$(gh api --hostname github.com "repos/$owner_repo" \
     --jq '[.visibility, .permissions.push] | @tsv' 2>/dev/null) \
-    || stop "GitHub destination lookup failed; no snapshot push"
+    || finish 3 "GitHub destination lookup failed" "Check GitHub CLI login and repository access."
   IFS=$'\t' read -r visibility can_push <<< "$api_result"
 
   [ "$visibility" = "private" ] \
-    || stop "effective GitHub push destination is not confirmed private; no snapshot push"
+    || finish 3 "effective GitHub push destination is not confirmed private" "Choose a verified private repository."
   [ "$can_push" = "true" ] \
-    || stop "effective GitHub push destination is not confirmed writable; no snapshot push"
+    || finish 3 "effective GitHub push destination is not confirmed writable" "Check the signed-in account and request push access."
   is_explicitly_approved "$push_url" \
-    || stop "effective push URL is not explicitly approved in pado.approvedRemote; no snapshot push"
+    || finish 3 "effective push URL is not explicitly approved in pado.approvedRemote" "Verify and approve each private push URL locally."
 
   log "PRECONDITION: effective GitHub push destination is private, writable, and approved"
 done
 
 # All later candidate and object lists are materialized so producer failures
 # cannot look like an empty, successful scan through process substitution.
-TMP_WORK=$(mktemp -d "$TMPDIR/pado-wip.XXXXXX" 2>/dev/null) || exit 1
+storage_error() { finish 1 "$1" "Check temporary storage space and permissions."; }
+TMP_WORK=$(mktemp -d "$TMPDIR/pado-wip.XXXXXX" 2>/dev/null) || storage_error "could not create temporary workspace"
 TMP_INDEX="$TMP_WORK/index"
 FILTER_PATHS="$TMP_WORK/filter-paths"
 TREE_ENTRIES="$TMP_WORK/tree-entries"
 trap 'rm -rf -- "$TMP_WORK"' EXIT
 
 # A file avoids the path separator in GIT_ALTERNATE_OBJECT_DIRECTORIES.
-mkdir -p "$TMP_WORK/objects/info" 2>/dev/null || exit 1
-printf '%s\n' "$COMMON_GIT/objects" 2>/dev/null > "$TMP_WORK/objects/info/alternates" || exit 1
+mkdir -p "$TMP_WORK/objects/info" 2>/dev/null || storage_error "could not create temporary object directory"
+printf '%s\n' "$COMMON_GIT/objects" 2>/dev/null > "$TMP_WORK/objects/info/alternates" || storage_error "could not configure object access"
 
 # Keep shared indexes, filesystem monitors and hooks out of snapshot I/O.
 SOURCE_CONFIG="'core.splitIndex=false' 'core.fsmonitor=false' 'core.hooksPath=/dev/null'"
@@ -231,11 +251,11 @@ else
 fi
 WIP_REF="refs/pado-wip/$HOST/$branch"
 git check-ref-format "$WIP_REF" >/dev/null 2>&1 \
-  || stop "derived mirror ref is invalid; snapshot was not pushed"
+  || finish 3 "derived mirror ref is invalid" "Check the host and branch names."
 
 OUTBOUND_REPO="$TMP_WORK/outbound.git"
 OUTBOUND_PACK="$TMP_WORK/outbound.pack"
-git init -q --bare --template= "$OUTBOUND_REPO" 2>/dev/null || exit 1
+git init -q --bare --template= "$OUTBOUND_REPO" 2>/dev/null || storage_error "could not initialize outbound repository"
 
 # Compare complete output, including trailing newlines, before contacting Git remotes.
 check_resolution() {
@@ -246,19 +266,19 @@ check_resolution() {
 probe_remote="pado-check-$$-$RANDOM"
 # Some Git versions require a local remote entry before accepting a -c URL.
 git -C "$OUTBOUND_REPO" config --local "remote.$probe_remote.skipDefaultUpdate" true 2>/dev/null \
-  || stop "could not prepare outbound URL check; no snapshot push"
+  || finish 3 "could not prepare outbound URL check" "Check temporary storage and Git configuration."
 for push_url in "${PUSH_URLS[@]}"; do
   check_resolution -c "remote.$probe_remote.url=$push_url" remote get-url --push --all "$probe_remote" \
-    || stop "outbound push URL could not be confirmed; no snapshot push"
+    || finish 3 "outbound push URL could not be confirmed" "Check Git URL rewrites."
   check_resolution ls-remote --get-url "$push_url" \
-    || stop "outbound fetch URL could not be confirmed; no snapshot push"
+    || finish 3 "outbound fetch URL could not be confirmed" "Check Git URL rewrites."
 done
 
 # ls-remote also matches suffixes. An empty lease requires an absent ref.
 EXPECTED_OIDS=()
 for push_url in "${PUSH_URLS[@]}"; do
   remote_refs=$(git -C "$OUTBOUND_REPO" ls-remote --refs "$push_url" "$WIP_REF" 2>/dev/null) \
-    || stop "snapshot ref lookup failed; no push"
+    || finish 3 "snapshot ref lookup failed" "Check Git authentication and remote access."
   expected=""
   while IFS=$'\t' read -r oid ref; do
     if [ "$ref" = "$WIP_REF" ]; then
@@ -288,23 +308,19 @@ read_source_index() {
 
 # Keep all index stages but drop flags that hide worktree edits.
 if ! read_source_index > "$TMP_WORK/index-entries" 2>/dev/null; then
-  log "ERROR: could not enumerate source index"
-  exit 1
+  finish 1 "could not enumerate source index" "Check the source index and read permissions."
 fi
 if ! snapshot_git update-index -z --index-info < "$TMP_WORK/index-entries" 2>/dev/null; then
-  log "ERROR: could not build snapshot index"
-  exit 1
+  finish 1 "could not build snapshot index" "Check the source index and temporary storage."
 fi
 
 # Reject external clean filters before `git add` can invoke them. Supporting an
 # external object store requires separately validating its payload and endpoint.
 if ! snapshot_git ls-files --cached --others --exclude-standard -z > "$FILTER_PATHS" 2>/dev/null; then
-  log "ERROR: could not enumerate snapshot candidates"
-  exit 1
+  finish 1 "could not enumerate snapshot candidates" "Check worktree permissions."
 fi
 filter_error() {
-  log "ERROR: could not inspect Git filter attributes"
-  exit 1
+  finish 1 "could not inspect Git filter attributes" "Check Git attributes and temporary storage."
 }
 
 FILTER_RESULTS="$TMP_WORK/filter-results"
@@ -312,12 +328,20 @@ snapshot_git check-attr --stdin -z filter < "$FILTER_PATHS" > "$FILTER_RESULTS" 
 
 # Validate the entire response before reporting a blocked filter.
 filter_blocked=0
+nested_count=0
+add_args=(add -A --)
 {
   while IFS= read -r -d '' path; do
     IFS= read -r -d '' filter_path <&3 || filter_error
     IFS= read -r -d '' attribute <&3 || filter_error
     IFS= read -r -d '' filter_value <&3 || filter_error
     [ "$filter_path" = "$path" ] && [ "$attribute" = filter ] || filter_error
+    # Untracked repositories end in /. Git cannot stage an unborn HEAD.
+    if [[ "$path" = */ ]] && ! git -C "$REPO/$path" rev-parse --verify -q HEAD >/dev/null \
+        && git -C "$REPO/$path" symbolic-ref -q HEAD >/dev/null; then
+      add_args+=(":(top,exclude,literal)${path%/}")
+      nested_count=$((nested_count + 1))
+    fi
     case "$filter_value" in
       ""|unspecified|unset) ;;
       *) filter_blocked=1 ;;
@@ -330,15 +354,13 @@ filter_blocked=0
   fi
 } < "$FILTER_PATHS" 3< "$FILTER_RESULTS" || filter_error
 if [ "$filter_blocked" = 1 ]; then
-  log "SECRET GATE: snapshot blocked; reason=external-filter (path and value not recorded)"
-  exit 4
+  finish 4 "snapshot blocked; reason=external-filter (path and value not recorded)" "Review Git filters before retrying."
 fi
 
 # Build the exact tree first. The secret gate scans these immutable blobs, so a
 # concurrent edit can only wait for the next mirror; it cannot enter unscanned.
-if ! snapshot_git add -A || ! TREE=$(snapshot_git write-tree); then
-  log "ERROR: could not build snapshot tree"
-  exit 1
+if ! snapshot_git "${add_args[@]}" || ! TREE=$(snapshot_git write-tree); then
+  finish 1 "could not build snapshot tree" "Check file access and nested repository HEADs."
 fi
 
 BLOCKED_REASON=""
@@ -346,13 +368,16 @@ SECRET_PATTERN="(^|[^A-Za-z0-9_])(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{20,}|AIza
 LFS_POINTER_HEADER="version https://git-lfs.github.com/spec/v1"
 BLOB_FILE="$TMP_WORK/blob"
 if ! snapshot_git ls-tree -r -z "$TREE" > "$TREE_ENTRIES"; then
-  log "ERROR: could not enumerate snapshot tree"
-  exit 1
+  finish 1 "could not enumerate snapshot tree" "Check Git objects and temporary storage."
 fi
 while IFS= read -r -d '' entry; do
   metadata=${entry%%$'\t'*}
   path=${entry#*$'\t'}
   set -- $metadata
+  if [ "$1" = 160000 ]; then
+    nested_count=$((nested_count + 1))
+    continue
+  fi
   object_type=$2
   object_id=$3
   [ "$object_type" = "blob" ] || continue
@@ -364,32 +389,31 @@ while IFS= read -r -d '' entry; do
       ;;
   esac
 
-  snapshot_git cat-file blob "$object_id" > "$BLOB_FILE" || exit 1
+  snapshot_git cat-file blob "$object_id" > "$BLOB_FILE" \
+    || finish 1 "could not read snapshot blob" "Check Git objects and temporary storage."
 
   LC_ALL=C grep -a -qE "$SECRET_PATTERN" "$BLOB_FILE"
   grep_rc=$?
   case "$grep_rc" in
     0) BLOCKED_REASON="content-pattern"; break ;;
     1) ;;
-    *) log "ERROR: secret scanner failed"; exit 1 ;;
+    *) finish 1 "secret scanner failed" "Check grep and temporary storage." ;;
   esac
 
   # Keep the first line binary-safe and check both commands independently.
   if ! LC_ALL=C head -n 1 "$BLOB_FILE" > "$TMP_WORK/first-line"; then
-    log "ERROR: LFS header read failed"
-    exit 1
+    finish 1 "LFS header read failed" "Check temporary storage and file access."
   fi
   LC_ALL=C grep -aFx "$LFS_POINTER_HEADER" "$TMP_WORK/first-line" > /dev/null
   case "$?" in
     0) BLOCKED_REASON="git-lfs-pointer"; break ;;
     1) ;;
-    *) log "ERROR: LFS header search failed"; exit 1 ;;
+    *) finish 1 "LFS header search failed" "Check grep and temporary storage." ;;
   esac
 done < "$TREE_ENTRIES"
 
 if [ -n "$BLOCKED_REASON" ]; then
-  log "SECRET GATE: snapshot blocked; reason=$BLOCKED_REASON (path and value not recorded)"
-  exit 4
+  finish 4 "snapshot blocked; reason=$BLOCKED_REASON (path and value not recorded)" "Review and exclude blocked data before retrying."
 fi
 
 synthetic_commit() {
@@ -403,26 +427,24 @@ synthetic_commit() {
 }
 
 # Probe with a harmless root commit. Never upload local HEAD or its history.
-EMPTY_TREE=$(snapshot_git mktree </dev/null) || exit 1
-PROBE_COMMIT=$(synthetic_commit "$EMPTY_TREE" "pado-wip write probe") || exit 1
+EMPTY_TREE=$(snapshot_git mktree </dev/null) || storage_error "could not build probe tree"
+PROBE_COMMIT=$(synthetic_commit "$EMPTY_TREE" "pado-wip write probe") || storage_error "could not create probe commit"
 PROBE="refs/pado-wip/_probe/$HOST/$$-$(date +%s)-${RANDOM:-0}"
 
-SNAPSHOT_COMMIT=$(synthetic_commit "$TREE" "pado-wip snapshot") || exit 1
+SNAPSHOT_COMMIT=$(synthetic_commit "$TREE" "pado-wip snapshot") || storage_error "could not create snapshot commit"
 
 # Transfer only the two synthetic roots into a clean temporary repository. All
 # outbound writes use the exact URLs already validated above, with local hooks
 # disabled, so repository config cannot change the destination or upload LFS.
 if ! printf '%s\n%s\n' "$PROBE_COMMIT" "$SNAPSHOT_COMMIT" \
     | snapshot_git pack-objects --stdout --revs > "$OUTBOUND_PACK"; then
-  log "ERROR: could not isolate outbound snapshot objects"
-  exit 1
+  finish 1 "could not isolate outbound snapshot objects" "Check Git objects and temporary storage."
 fi
-git -C "$OUTBOUND_REPO" index-pack --stdin < "$OUTBOUND_PACK" >/dev/null 2>&1 || exit 1
+git -C "$OUTBOUND_REPO" index-pack --stdin < "$OUTBOUND_PACK" >/dev/null 2>&1 || storage_error "could not import snapshot pack"
 # A pattern refspec maps this sole ref literally. An explicit destination
 # can resolve to refs/heads/<full-ref> when the target is absent.
 git -C "$OUTBOUND_REPO" update-ref "$WIP_REF" "$SNAPSHOT_COMMIT" 2>/dev/null || {
-  log "ERROR: could not prepare outbound snapshot ref"
-  exit 1
+  finish 1 "could not prepare outbound snapshot ref" "Check temporary storage and ref permissions."
 }
 
 push_exact() {
@@ -440,7 +462,7 @@ for push_url in "${PUSH_URLS[@]}"; do
         push_exact "$cleanup_url" ":$PROBE" >/dev/null 2>&1 || log "ERROR: probe cleanup failed"
       done
     fi
-    stop "custom-ref write probe failed; no snapshot push"
+    finish 3 "custom-ref write probe failed" "Check custom ref permissions."
   fi
   PROBED_URLS+=("$push_url")
 done
@@ -450,25 +472,31 @@ for push_url in "${PROBED_URLS[@]}"; do
   push_exact "$push_url" ":$PROBE" || cleanup_failed=1
 done
 if [ "$cleanup_failed" != 0 ]; then
-  log "PRECONDITION FAIL-CLOSED: probe cleanup failed; snapshot was not pushed"
-  exit 3
+  finish 3 "probe cleanup failed" "Check ref deletion permissions and remove any leftover probe."
 fi
 log "PRECONDITION: unique write probe succeeded and was removed"
+
+push_error() {
+  finish 1 "$1 at destination $((i + 1)) ($i/${#PUSH_URLS[@]} updated)" "$2"
+}
 
 for i in "${!PUSH_URLS[@]}"; do
   read_source_head
   if [ "$current_head" != "$HEAD_SHA" ] || [ "$current_branch" != "$BRANCH" ]; then
-    log "ERROR: source HEAD or branch changed before snapshot push"
-    exit 1
+    push_error "source HEAD or branch changed before snapshot push" "Retry with a stable worktree."
   fi
   if ! git -C "$OUTBOUND_REPO" push --no-verify -q \
       "--force-with-lease=$WIP_REF:${EXPECTED_OIDS[$i]}" \
       "${PUSH_URLS[$i]}" "$WIP_REF*:$WIP_REF*" 2>/dev/null; then
-    log "ERROR: snapshot push failed"
-    exit 1
+    push_error "snapshot push failed" "Check remote refs and write access before retrying."
   fi
 done
 
 log "MIRROR OK: snapshot ref updated"
-printf '%s\n' "$SNAPSHOT_COMMIT"
+printf '%s\n' "$SNAPSHOT_COMMIT" >&5
+if [ "$nested_count" -gt 0 ]; then
+  noun=repositories
+  [ "$nested_count" -ne 1 ] || noun=repository
+  finish 5 "contents of $nested_count nested Git $noun omitted" "Mirror each repository separately."
+fi
 exit 0

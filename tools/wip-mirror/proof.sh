@@ -26,6 +26,12 @@ FAIL=0
 ok() { printf 'PASS: %s\n' "$1"; PASS=$((PASS + 1)); }
 bad() { printf 'FAIL: %s\n' "$1"; FAIL=$((FAIL + 1)); }
 
+OUT="$WORK/stdout"
+ERR="$WORK/stderr"
+one_reason() {
+  [ ! -s "$OUT" ] && [ "$(wc -l < "$ERR")" -eq 1 ] && grep -qF "$1" "$ERR"
+}
+
 export PADO_LOG="$ROOT/mirror.log"
 : > "$PADO_LOG"
 
@@ -219,8 +225,13 @@ printf 'token = "%s"\n' "$SECRET_VALUE" > "$WEIRD_FILE"
 capture "$SRC" "$ROOT/before-secret.txt"
 secret_oid=$(git -C "$SRC" hash-object -- "$WEIRD_FILE") || exit 1
 manifest "$SRC/.git" > "$WORK/git-before" || exit 1
-PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$SRC" origin >/dev/null
+PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$SRC" origin > "$OUT" 2> "$ERR"
 rc=$?
+if one_reason "content-pattern" && ! grep -qE "odd-|name-파일|$SECRET_VALUE" "$ERR" "$PADO_LOG"; then
+  ok "secret refusal explains the block without leaking the name or value"
+else
+  bad "missing or unsafe secret diagnostic"
+fi
 manifest "$SRC/.git" > "$WORK/git-after" || exit 1
 if [ "$rc" = 4 ] && ! git -C "$SRC" cat-file -e "$secret_oid" 2>/dev/null \
     && cmp -s "$WORK/git-before" "$WORK/git-after"; then
@@ -519,14 +530,18 @@ for kind in absolute relative; do
 done
 
 check_location() {
-  local label=$1 log_path=$2 temp=$3 watched=$4 rc mode
+  local label=$1 log_path=$2 temp=$3 watched=$4 rc mode expected
+  case "$label" in
+    *temp) expected="ERROR: unsafe or inaccessible temporary directory. Set TMPDIR outside the repository." ;;
+    *) expected="ERROR: unsafe or inaccessible log. Choose a fresh writable log outside the repository." ;;
+  esac
   mode=$(file_mode "$watched") || exit 1
   manifest "$GUARD" > "$WORK/location-before" || exit 1
   PADO_LOG="$log_path" TMPDIR="$temp" PADO_TEST_APPROVED_REMOTE=1 \
-    bash "$MIRROR" "$GUARD_TREE" >/dev/null 2>"$WORK/location-err"
+    bash "$MIRROR" "$GUARD_TREE" > "$OUT" 2> "$ERR"
   rc=$?
   manifest "$GUARD" > "$WORK/location-after" || exit 1
-  if [ "$rc" = 1 ] && [ ! -s "$WORK/location-err" ] \
+  if [ "$rc" = 1 ] && [ ! -s "$OUT" ] && printf '%s\n' "$expected" | cmp -s - "$ERR" \
       && cmp -s "$WORK/location-before" "$WORK/location-after" \
       && [ "$(file_mode "$watched")" = "$mode" ] \
       && refs=$(git -C "$GUARD_BARE" for-each-ref) && [ -z "$refs" ]; then
@@ -631,7 +646,7 @@ github_refused() {
   PADO_REAL_GIT="$REAL_GIT" \
   PADO_PUSH_MARKER="$marker" \
   PATH="$ROOT/bin:$PATH" \
-    bash "$MIRROR" "$2" origin >/dev/null
+    bash "$MIRROR" "$2" origin > "$OUT" 2> "$ERR"
   [ "$?" = 3 ] && [ ! -e "$marker" ]
 }
 
@@ -650,10 +665,18 @@ fi
 # 15. Private but unapproved URL is refused.
 git -C "$GITHUB_SRC" config --unset pado.approvedRemote
 git -C "$GITHUB_SRC" remote set-url origin "https://github.com/example/private.git"
-if github_refused 15 "$GITHUB_SRC"; then
+if github_refused 15 "$GITHUB_SRC" && one_reason "no local approval"; then
   ok "private but unapproved GitHub destination refused"
 else
-  bad "unapproved private destination was accepted"
+  bad "missing approval was not refused and explained"
+fi
+
+git -C "$GITHUB_SRC" remote set-url origin "https://github.com/example/readonly.git"
+if github_refused readonly "$GITHUB_SRC" && one_reason "not confirmed writable" \
+    && ! grep -qF 'example/readonly' "$ERR" "$PADO_LOG"; then
+  ok "missing push permission explained without a URL"
+else
+  bad "missing or unsafe write permission diagnostic"
 fi
 
 # 16. Effective pushurl, not fetch URL, controls the safety decision.
@@ -671,7 +694,8 @@ CREDENTIAL="tok""en-proof-private"
 GITHUB_HOST="github.com"
 git -C "$GITHUB_SRC" remote set-url --delete --push origin "https://github.com/example/public.git" 2>/dev/null || true
 git -C "$GITHUB_SRC" remote set-url --push origin "https://user:$CREDENTIAL@$GITHUB_HOST/example/private.git"
-if github_refused 17 "$GITHUB_SRC" && ! grep -qF "$CREDENTIAL" "$PADO_LOG"; then
+if github_refused 17 "$GITHUB_SRC" && one_reason "credential-bearing" \
+    && ! grep -qE "$CREDENTIAL|example/private" "$ERR" "$PADO_LOG"; then
   ok "URL credentials were rejected and redacted"
 else
   bad "URL credential handling was unsafe"
@@ -1227,6 +1251,97 @@ else
   bad "per-destination snapshot ref matching failed"
 fi
 
+# Reject only the second snapshot, after both probes have been removed.
+cat > "$MULTI_TWO/hooks/update" <<'HOOK'
+#!/bin/sh
+case "$1" in
+  refs/pado-wip/_probe/*) exit 0 ;;
+  refs/pado-wip/*) echo hidden-hook-detail >&2; exit 1 ;;
+esac
+HOOK
+chmod +x "$MULTI_TWO/hooks/update" || exit 1
+init_committed_repo "$MULTI_SRC/hidden-nested"
+printf 'partial\n' > "$MULTI_SRC/tracked.txt"
+PADO_LOG="$WORK/partial.log" PADO_TEST_APPROVED_REMOTE=1 \
+  bash "$MIRROR" "$MULTI_SRC" > "$OUT" 2> "$ERR"
+if [ "$?" = 1 ] && one_reason "1/2" && grep -qF 'destination 2' "$ERR" \
+    && grep -qF "$(cat "$ERR")" "$WORK/partial.log" \
+    && ! grep -qE 'multi-|hidden-' "$ERR" "$WORK/partial.log" \
+    && [ "$(git -C "$MULTI_ONE" show "$multi_one_ref:tracked.txt")" = partial ] \
+    && [ "$(git -C "$MULTI_TWO" rev-parse "$multi_two_ref")" = "$next_sha" ] \
+    && [ "$(probe_ref_count "$MULTI_ONE")" = 0 ] && [ "$(probe_ref_count "$MULTI_TWO")" = 0 ]; then
+  ok "second snapshot rejection reported partial success despite a nested repository"
+else
+  bad "partial snapshot failure mishandled"
+fi
+
+# Restore from the approved push URL when the fetch URL points elsewhere.
+SPLIT_SRC="$ROOT/split-src"
+FETCH_BARE="$ROOT/fetch.git"
+PUSH_BARE="$ROOT/push.git"
+init_committed_repo "$SPLIT_SRC"
+git init -q --bare "$FETCH_BARE" || exit 1
+git init -q --bare "$PUSH_BARE" || exit 1
+git -C "$SPLIT_SRC" remote add origin "$FETCH_BARE" || exit 1
+git -C "$SPLIT_SRC" remote set-url --push origin "$PUSH_BARE" || exit 1
+git -C "$SPLIT_SRC" config pado.approvedRemote "$PUSH_BARE" || exit 1
+printf 'pending\n' > "$SPLIT_SRC/extra"
+restore_snapshot() (
+  cd "$SPLIT_SRC" || exit 1
+  push_url=$(git remote get-url --push --all origin) || exit 1
+  [ "$push_url" = "$(git config --local --get-all pado.approvedRemote)" ] || exit 1
+  refs=$(git ls-remote --refs "$push_url" 'refs/pado-wip/*') || exit 1
+  ref=$(printf '%s\n' "$refs" | awk '$2 !~ /^refs\/pado-wip\/_probe\// {print $2; exit}')
+  [ -n "$ref" ] && git init -q "$ROOT/recovered" && cd "$ROOT/recovered" \
+    && git fetch "$push_url" "$ref" 2>/dev/null && git checkout --detach FETCH_HEAD 2>/dev/null \
+    && [ "$(git rev-parse HEAD)" = "$split_sha" ] && diff -r -x .git "$SPLIT_SRC" . >/dev/null
+)
+if split_sha=$(PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$SPLIT_SRC" 2> "$ERR") \
+    && [ ! -s "$ERR" ] && [ -z "$(snapshot_ref "$FETCH_BARE")" ] && restore_snapshot; then
+  ok "documented restore found the snapshot only at the push URL"
+else
+  bad "restore with separate fetch and push URLs failed"
+fi
+
+check_nested() {
+  local ref before sha rc
+  ref=$(snapshot_ref "$PUSH_BARE")
+  before=$(git -C "$PUSH_BARE" rev-parse "$ref") || exit 1
+  printf '%s\n' "$1" > "$SPLIT_SRC/tracked.txt"
+  : > "$WORK/nested.log"
+  PADO_LOG="$WORK/nested.log" PADO_TEST_APPROVED_REMOTE=1 \
+    bash "$MIRROR" "$SPLIT_SRC" > "$OUT" 2> "$ERR"
+  rc=$?
+  sha=$(git -C "$PUSH_BARE" rev-parse "$ref") || exit 1
+  if [ "$rc" = 5 ] && [ "$sha" != "$before" ] && [ "$(cat "$OUT")" = "$sha" ] \
+      && [ "$(git -C "$PUSH_BARE" show "$sha:tracked.txt")" = "$1" ] \
+      && [ "$(git -C "$PUSH_BARE" show "$sha:extra")" = pending ] \
+      && [ "$(git -C "$PUSH_BARE" ls-tree -r "$sha" | grep -c '^160000 ')" -eq "$3" ] \
+      && [ -z "$(git -C "$PUSH_BARE" ls-tree "$sha" -- ':(literal)hidden-[u]')" ] \
+      && grep -qF "$2 nested" "$ERR" && grep -qF "separately" "$ERR" \
+      && grep -qF "$(cat "$ERR")" "$WORK/nested.log" && ! grep -qF hidden- "$ERR" "$WORK/nested.log"; then
+    ok "nested contents omitted and reported ($1)"
+  else
+    bad "nested snapshot or warning incorrect ($1, exit $rc)"
+  fi
+}
+
+git init -q "$SPLIT_SRC/hidden-[u]" || exit 1
+printf 'private\n' > "$SPLIT_SRC/hidden-[u]/note"
+check_nested unborn 1 0
+mv "$SPLIT_SRC/hidden-[u]" "$ROOT/unborn-nested" || exit 1
+init_committed_repo "$SPLIT_SRC/hidden-u"
+check_nested untracked 1 1
+mv "$SPLIT_SRC/hidden-u" "$ROOT/committed-nested" || exit 1
+git -C "$SPLIT_SRC" submodule add -q "$SRC" hidden-module || exit 1
+git -C "$SPLIT_SRC" commit -qm submodule -- .gitmodules hidden-module || exit 1
+check_nested clean 1 1
+printf 'changed\n' >> "$SPLIT_SRC/hidden-module/tracked.txt"
+check_nested dirty 1 1
+mv "$ROOT/unborn-nested" "$SPLIT_SRC/hidden-[u]" || exit 1
+mv "$ROOT/committed-nested" "$SPLIT_SRC/hidden-u" || exit 1
+check_nested combined 3 2
+
 # A hook's repository must not replace the requested source or outbound repo.
 CALLER="$ROOT/caller"
 TARGET="$ROOT/target"
@@ -1260,11 +1375,12 @@ else
 fi
 
 PADO_LOG="$TARGET/missing.log" PADO_TEST_APPROVED_REMOTE=1 \
-  bash "$MIRROR" "$ROOT/no-such-repository" origin >/dev/null 2>&1
-if [ "$?" = 1 ] && [ ! -e "$TARGET/missing.log" ]; then
+  bash "$MIRROR" "$ROOT/no-such-repository" origin > "$OUT" 2> "$ERR"
+if [ "$?" = 1 ] && [ ! -e "$TARGET/missing.log" ] && one_reason "repository" \
+    && ! grep -qF no-such-repository "$ERR"; then
   ok "missing repository keeps exit code 1"
 else
-  bad "missing repository exit code changed"
+  bad "missing repository refusal or diagnostic incorrect"
 fi
 
 # 26. Log is private even when the caller supplies its path.
