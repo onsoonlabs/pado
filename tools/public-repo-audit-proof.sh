@@ -60,6 +60,21 @@ expect_block() {
 }
 
 TOKEN="ghp_$(printf 'a%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20)"
+PUBLIC_AUTHOR_EMAIL="synthetic-public@""example.test"
+
+expect_failure() {
+  local output rc
+  output=$(bash "$AUDIT" "$2" 2>&1)
+  rc=$?
+  if [ "$rc" = 1 ] && [[ "$output" = *"$3"* ]] \
+      && [[ "$output" != *"PUBLIC-AUDIT PASS"* ]] \
+      && [[ "$output" != *"$PUBLIC_AUTHOR_EMAIL"* && "$output" != *"$TOKEN"* ]] \
+      && [[ "$output" != *"private-marker"* && "$output" != *"$ROOT"* ]]; then
+    ok "$1"
+  else
+    bad "$1"
+  fi
+}
 
 # A conventional root test suite is publishable source, not local scratch.
 BASE_REPO="$ROOT/base"
@@ -72,6 +87,40 @@ printf '%s\n' "$LEGACY_SCANNER_LITERAL" > "$SAFE_REPO/test/scanner-pattern.txt"
 git -C "$SAFE_REPO" add test/future-test.sh test/scanner-pattern.txt
 git -C "$SAFE_REPO" commit -qm add-test
 expect_pass "safe history, scanner literals, and conventional tests accepted" "$SAFE_REPO"
+
+# Keep the blob empty so only the tree can trigger a finding.
+for kind in email token newline windows; do
+  NAME_REPO=$(clone_fixture "name-$kind")
+  case "$kind" in
+    email) filename="private-marker $PUBLIC_AUTHOR_EMAIL" ;;
+    token) filename="private-marker $TOKEN" ;;
+    newline) filename=$'private-marker\n'"$PUBLIC_AUTHOR_EMAIL" ;;
+    windows) filename='C:\''Users\private-marker' ;;
+  esac
+  : 2>/dev/null > "$NAME_REPO/$filename" || exit 1
+  git -C "$NAME_REPO" add -A 2>/dev/null || exit 1
+  git -C "$NAME_REPO" commit -qm add-name 2>/dev/null || exit 1
+  expect_failure "empty file with $kind in name blocked and redacted" "$NAME_REPO" "violates"
+  if [ "$kind" = email ] || [ "$kind" = token ]; then
+    rm -- "$NAME_REPO/$filename" 2>/dev/null || exit 1
+    git -C "$NAME_REPO" commit -qam delete-name 2>/dev/null || exit 1
+    expect_failure "deleted $kind name blocked and redacted" "$NAME_REPO" "violates"
+  fi
+done
+
+NAMES_REPO=$(clone_fixture safe-names)
+mkdir -p "$NAMES_REPO/docs/""home/guide" "$NAMES_REPO/home" || exit 1
+: > "$NAMES_REPO/docs/""home/guide/-한 글"
+: > "$NAMES_REPO/""home/"$'line\nbreak'
+: > "$NAMES_REPO/-safe@""users.noreply.github.com"
+git -C "$NAMES_REPO" add -A || exit 1
+git -C "$NAMES_REPO" commit -qm safe-names || exit 1
+expect_pass "relative folders, unusual names and noreply address accepted" "$NAMES_REPO"
+mkdir -p "$NAMES_REPO/nested/tools/wip-mirror/run"
+: > "$NAMES_REPO/nested/tools/wip-mirror/run/item"
+git -C "$NAMES_REPO" add -f nested || exit 1
+git -C "$NAMES_REPO" commit -qm nested-local || exit 1
+expect_failure "nested local mirror directory blocked" "$NAMES_REPO" "local-only path"
 
 # Enumeration errors must fail closed instead of producing an empty scan set.
 ENUM_BIN="$ROOT/enum-bin"
@@ -124,7 +173,8 @@ PADO_REAL_GREP="$(command -v grep)" PADO_EMAIL_MARKER="$EMAIL_MARKER" \
 audit_rc=$?
 grep -Fq 'PUBLIC-AUDIT PASS' "$ROOT/result.log"
 pass_rc=$?
-if [ -e "$EMAIL_MARKER" ] && [ "$audit_rc" = 1 ] && [ "$pass_rc" = 1 ]; then
+if [ -e "$EMAIL_MARKER" ] && [ "$audit_rc" = 1 ] && [ "$pass_rc" = 1 ] \
+    && grep -Fq 'could not inspect reachable tree' "$ROOT/result.log"; then
   ok "email extraction error failed closed"
 else
   bad "email extraction error did not fail closed"
@@ -139,7 +189,6 @@ git -C "$MERGE_REPO" add head.txt
 git -C "$MERGE_REPO" commit -qm head
 merge_head=$(git -C "$MERGE_REPO" rev-parse HEAD)
 merge_tree=$(git -C "$MERGE_REPO" rev-parse HEAD^{tree})
-PUBLIC_AUTHOR_EMAIL="synthetic-public@""example.test"
 merge_sha=$(GIT_AUTHOR_NAME="public-account" \
   GIT_AUTHOR_EMAIL="$PUBLIC_AUTHOR_EMAIL" \
   GIT_COMMITTER_NAME="GitHub" \
@@ -274,6 +323,27 @@ git -C "$PATH_HISTORY_REPO" rm -q .env
 git -C "$PATH_HISTORY_REPO" commit -qm delete-sensitive-path
 expect_block "deleted reachable sensitive path blocked" "$PATH_HISTORY_REPO"
 
+ENV_DIR_REPO=$(clone_fixture env-directory)
+mkdir "$ENV_DIR_REPO/.env.d" || exit 1
+printf 'value\n' > "$ENV_DIR_REPO/.env.d/item"
+git -C "$ENV_DIR_REPO" add -f .env.d || exit 1
+git -C "$ENV_DIR_REPO" commit -qm env-directory || exit 1
+expect_block "environment directory blocked" "$ENV_DIR_REPO"
+
+for history in unsafe safe; do
+  source_repo=$PATH_HISTORY_REPO
+  [ "$history" != safe ] || source_repo=$SAFE_REPO
+  shallow_repo="$ROOT/shallow-$history"
+  git clone -q --depth=1 "file://$source_repo" "$shallow_repo" 2>/dev/null || exit 1
+  expect_failure "$history shallow history blocked with recovery command" "$shallow_repo" "git fetch --unshallow"
+  git -C "$shallow_repo" fetch -q --unshallow 2>/dev/null || exit 1
+  if [ "$history" = safe ]; then
+    expect_pass "safe full history accepted after unshallow" "$shallow_repo"
+  else
+    expect_failure "forbidden history detected after unshallow" "$shallow_repo" "local-only path"
+  fi
+done
+
 check_inherited_paths() {
   GIT_DIR="$1/.git" GIT_WORK_TREE="$1" GIT_INDEX_FILE="$1/.git/index" \
     GIT_OBJECT_DIRECTORY="$1/.git/objects" bash "$AUDIT" "$2" > "$ROOT/result.log" 2>&1
@@ -316,6 +386,65 @@ printf 'fixture\n' > "$EXAMPLE_REPO/A.xcresult-example/file"
 git -C "$EXAMPLE_REPO" add -f A.xcresult-example
 git -C "$EXAMPLE_REPO" commit -qm example
 expect_pass "xcresult-example directory allowed" "$EXAMPLE_REPO"
+
+# Corrupt only the type lookup. Count invocations separately from its output.
+BATCH_BIN="$ROOT/batch-bin"
+mkdir "$BATCH_BIN" || exit 1
+cat > "$BATCH_BIN/git" <<'STUB'
+#!/bin/bash
+case "$1 $2" in
+  'rev-parse --is-shallow-repository')
+    if [ "$PADO_MODE" = shallow-error ]; then
+      printf 'false\n'
+      exit 9
+    fi ;;
+  'rev-list --objects') : > "$PADO_TRACE/enumerated" ;;
+  'cat-file -t') echo single >> "$PADO_TRACE/calls" ;;
+  'cat-file --batch-check=%(objectname) %(objecttype)')
+    echo batch >> "$PADO_TRACE/calls"
+    rows="$PADO_TRACE/rows"
+    "$PADO_REAL_GIT" "$@" > "$rows" || exit 1
+    case "$PADO_MODE" in
+      partial) head -n 1 "$rows"; exit 9 ;;
+      omitted) sed '$d' "$rows" ;;
+      missing) sed '1s/ .*/ missing/' "$rows" ;;
+      order) awk 'NR == 1 { first = $0; next } { print } NR == 2 { print first }' "$rows" ;;
+      extra) cat "$rows"; head -n 1 "$rows" ;;
+      truncated) printf '%s' "$(cat "$rows")" ;;
+      *) cat "$rows" ;;
+    esac
+    exit $? ;;
+esac
+exec "$PADO_REAL_GIT" "$@"
+STUB
+chmod +x "$BATCH_BIN/git"
+check_git_queries() {
+  local PATH="$BATCH_BIN:$PATH"
+  export PADO_REAL_GIT="$REAL_GIT" PADO_TRACE="$BATCH_BIN" PATH
+  PADO_MODE=shallow-error expect_failure "failed shallow query blocked" "$BASE_REPO" "git fetch --unshallow"
+  [ ! -e "$BATCH_BIN/enumerated" ] || bad "enumerated before verifying full history"
+  for mode in partial omitted missing order extra truncated; do
+    PADO_MODE="$mode" expect_failure "batch $mode failed closed" "$BASE_REPO" "PUBLIC-AUDIT FAIL"
+  done
+
+  LARGE_REPO="$ROOT/large"
+  git init -q "$LARGE_REPO" || exit 1
+  {
+    printf 'commit refs/heads/large\ncommitter test <test@invalid> 1700000000 +0000\ndata 4\nbulk\n'
+    for ((i = 1; i <= 500; i++)); do
+      printf 'M 100644 inline files/%d\ndata 4\n%04d\n' "$i" "$i"
+    done
+    printf '\ndone\n'
+  } | git -C "$LARGE_REPO" fast-import --quiet 2>/dev/null || exit 1
+  : > "$BATCH_BIN/calls"
+  if PADO_MODE=count bash "$AUDIT" "$LARGE_REPO" > "$ROOT/result.log" 2>&1 \
+      && [ "$(cat "$BATCH_BIN/calls")" = batch ] && [ "$(wc -l < "$BATCH_BIN/rows")" -ge 500 ]; then
+    ok "500+ objects used one batch and no single type queries"
+  else
+    bad "500+ objects used one batch and no single type queries"
+  fi
+}
+check_git_queries
 
 printf '\nRESULT: PASS=%s FAIL=%s\n' "$PASS" "$FAIL"
 [ "$FAIL" = 0 ]
