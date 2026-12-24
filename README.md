@@ -10,17 +10,25 @@ Pado is also testing whether an AI coding setup — settings, MCP servers, skill
 
 ## Status
 
-Early development — nothing to install yet.
+Early development. There is no package to install.
 
-We are currently validating the core assumption: that the configuration of AI coding tools (settings, MCP servers, skills) captured on macOS can be restored on Windows and cleanly removed afterwards. A strict non-administrator-account test remains open.
+**You can run today:** the [WIP mirror](tools/wip-mirror/README.md), a shell script you start by hand for one repository at a time. Sending a snapshot requires Git and GitHub CLI (`gh`) signed in to GitHub, and your approval of each destination.
 
-One restore run now has a result. [Phase 1 — Configuration portability, macOS to Windows](docs/phase-1-configuration-portability.md) reports what transferred, what was deliberately left behind, and why the experiment turned toward uncommitted work. Cleanup remains untested.
+**You can test offline:** from the root of a clone, run
 
-A separate local proof harness passed mirroring and restoration against a disposable repository. Its GitHub privacy and write checks were simulated; it did not push to a real GitHub remote. The prototype was merged in [PR #1](https://github.com/onsoonlabs/pado/pull/1).
+```sh
+bash tools/wip-mirror/proof.sh
+```
+
+This needs no GitHub sign-in, only Bash and Git 2.43 or later (for `git show-ref --exists`). It mirrors and restores disposable local repositories with simulated GitHub checks. Pushing to a real GitHub remote is not covered by the test.
+
+**Experiment only:** moving an AI coding setup from macOS to Windows. One restore run has a result, reported in [Phase 1 — Configuration portability, macOS to Windows](docs/phase-1-configuration-portability.md). Cleanup and a strict non-administrator-account test remain open.
+
+**Not built:** Capture, Restore and Cleanup below have no tool yet.
 
 ## What Pado does (planned MVP)
 
-- **Mirror** — copy the work you have not committed yet, one repository at a time, to an explicitly approved private GitHub remote without creating a commit on your current branch, switching branches, or changing your working tree.
+- **Mirror** (prototype available) — copy the work you have not committed yet, one repository at a time, to an explicitly approved private GitHub remote without creating a commit on your current branch, switching branches, or changing your working tree.
 - **Capture** — read the configuration of your AI coding tools on one machine and turn it into a small, portable specification.
 - **Restore** — recreate that setup on another machine, after you sign in to your tools there yourself.
 - **Cleanup** — remove what Pado placed, and report item by item: what was removed, what could not be verified, and what needs your manual review.
