@@ -145,24 +145,37 @@ if ! git -C "$REPO" ls-files --cached --others --exclude-standard -z > "$FILTER_
   log "ERROR: could not enumerate snapshot candidates"
   exit 1
 fi
-while IFS= read -r -d '' path; do
-  if ! filter_value=$(git -C "$REPO" check-attr -z filter -- "$path" | (
-      IFS= read -r -d '' _path || exit 1
-      IFS= read -r -d '' _attribute || exit 1
-      IFS= read -r -d '' value || exit 1
-      printf '%s' "$value"
-    )); then
-    log "ERROR: could not inspect Git filter attributes"
-    exit 1
+filter_error() {
+  log "ERROR: could not inspect Git filter attributes"
+  exit 1
+}
+
+FILTER_RESULTS="$TMP_WORK/filter-results"
+git -C "$REPO" check-attr --stdin -z filter < "$FILTER_PATHS" > "$FILTER_RESULTS" || filter_error
+
+# Validate the entire response before reporting a blocked filter.
+filter_blocked=0
+{
+  while IFS= read -r -d '' path; do
+    IFS= read -r -d '' filter_path <&3 || filter_error
+    IFS= read -r -d '' attribute <&3 || filter_error
+    IFS= read -r -d '' filter_value <&3 || filter_error
+    [ "$filter_path" = "$path" ] && [ "$attribute" = filter ] || filter_error
+    case "$filter_value" in
+      ""|unspecified|unset) ;;
+      *) filter_blocked=1 ;;
+    esac
+  done
+  # A failed read can still leave an unterminated field.
+  [ -z "$path" ] || filter_error
+  if IFS= read -r -d '' extra <&3 || [ -n "$extra" ]; then
+    filter_error
   fi
-  case "$filter_value" in
-    ""|unspecified|unset) ;;
-    *)
-      log "SECRET GATE: snapshot blocked; reason=external-filter (path and value not recorded)"
-      exit 4
-      ;;
-  esac
-done < "$FILTER_PATHS"
+} < "$FILTER_PATHS" 3< "$FILTER_RESULTS" || filter_error
+if [ "$filter_blocked" = 1 ]; then
+  log "SECRET GATE: snapshot blocked; reason=external-filter (path and value not recorded)"
+  exit 4
+fi
 
 # Build the exact tree first. The secret gate scans these immutable blobs, so a
 # concurrent edit can only wait for the next mirror; it cannot enter unscanned.

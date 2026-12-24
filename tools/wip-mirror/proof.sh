@@ -495,6 +495,75 @@ else
   bad "external filter executed or reached the outbound snapshot"
 fi
 
+# Check batch integrity before any remote write.
+ATTR_BIN="$ROOT/attr-bin"
+ATTR_SRC="$ROOT/attr-src"
+ATTR_CALLS="$ROOT/attr-calls"
+mkdir "$ATTR_BIN" || exit 1
+cat > "$ATTR_BIN/git" <<'GIT'
+#!/bin/bash
+if [ "$1" = -C ] && [ "$3" = check-attr ]; then
+  echo call >> "$PADO_ATTR_CALLS"
+  case "$PADO_ATTR_MODE" in
+    fail) "$PADO_REAL_GIT" "$@"; exit 1 ;;
+    truncated) printf 'tracked.txt\0filter\0unspecified'; exit 0 ;;
+    trailing) "$PADO_REAL_GIT" "$@" && printf 'partial'; exit $? ;;
+  esac
+fi
+exec "$PADO_REAL_GIT" "$@"
+GIT
+chmod +x "$ATTR_BIN/git"
+run_attr_mirror() {
+  ATTR_BARE="$ROOT/attr-$1.git"
+  git init -q --bare "$ATTR_BARE" || exit 1
+  git -C "$ATTR_SRC" config remote.origin.url "$ATTR_BARE" || exit 1
+  : > "$ATTR_CALLS"
+  PADO_ATTR_MODE="$1" PADO_ATTR_CALLS="$ATTR_CALLS" PADO_REAL_GIT="$REAL_GIT" \
+  PATH="$ATTR_BIN:$PATH" PADO_TEST_APPROVED_REMOTE=1 PADO_FILTER_MARKER="$FILTER_MARKER" \
+    bash "$MIRROR" "$ATTR_SRC" origin >/dev/null
+  rc=$?
+  attr_refs=$(git -C "$ATTR_BARE" for-each-ref) || exit 1
+}
+
+git init -q "$ATTR_SRC" || exit 1
+run_attr_mirror empty
+if [ "$rc" = 0 ] && [ -n "$(snapshot_ref "$ATTR_BARE")" ]; then
+  ok "empty candidate list mirrored"
+else
+  bad "empty candidate list failed"
+fi
+
+init_committed_repo "$ATTR_SRC"
+for mode in fail truncated trailing; do
+  run_attr_mirror "$mode"
+  if [ "$rc" = 1 ] && [ -z "$attr_refs" ]; then
+    ok "check-attr $mode stopped before remote writes"
+  else
+    bad "check-attr $mode failed open"
+  fi
+done
+
+# One tracked file, one unusual name and 548 ordinary files.
+printf 'ordinary\n' > "$ATTR_SRC/"$'-한글 space\nline.filtered' || exit 1
+for ((i=0; i<548; i++)); do
+  : > "$ATTR_SRC/item-$i" || exit 1
+done
+run_attr_mirror batch
+if [ "$rc" = 0 ] && [ -n "$(snapshot_ref "$ATTR_BARE")" ] && [ "$(wc -l < "$ATTR_CALLS")" -eq 1 ]; then
+  ok "550 candidates including an unusual path mirrored with one check-attr call"
+else
+  bad "candidate batch did not mirror with one check-attr call"
+fi
+
+printf '*.filtered filter=fixture\n' > "$ATTR_SRC/.gitattributes"
+git -C "$ATTR_SRC" config filter.fixture.clean "$FILTER_SCRIPT" || exit 1
+run_attr_mirror blocked
+if [ "$rc" = 4 ] && [ -z "$attr_refs" ] && [ ! -e "$FILTER_MARKER" ]; then
+  ok "unusual path blocked before filter execution and remote writes"
+else
+  bad "unusual path filter gate failed"
+fi
+
 # 23. Canonical LFS pointers stop before any hook or remote write.
 LFS_SRC="$ROOT/lfs-src"
 LFS_BARE="$ROOT/lfs-remote.git"
