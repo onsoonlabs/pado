@@ -1,20 +1,30 @@
 #!/bin/bash
-# Offline proof harness. All repositories and synthetic fixtures stay under run/.
+# Offline proof harness. Each invocation owns its fixtures and mirror copy.
 set -u
 
-cd "$(dirname "$0")" || exit 1
-ROOT="$PWD/run"
-OUTSIDE_REMOTE="$PWD/run-outside.git"
-MIRROR="$PWD/wip-mirror.sh"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 1
+TMP_BASE=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P) || exit 1
+WORK=$(mktemp -d "$TMP_BASE/pado-wip-proof.XXXXXX") || exit 1
+trap 'rm -rf -- "$WORK"' EXIT
+
+ROOT="$WORK/run"
+OUTSIDE_REMOTE="$WORK/run-outside.git"
+MIRROR="$WORK/wip-mirror.sh"
+export HOME="$WORK/home" TMPDIR="$WORK/tmp"
+mkdir "$ROOT" "$HOME" "$TMPDIR" || exit 1
+cp "$SCRIPT_DIR/wip-mirror.sh" "$MIRROR" || exit 1
+
+# Discard inherited repository paths, identities and config overrides.
+for name in "${!GIT_@}"; do
+  unset "$name"
+done
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
+
 PASS=0
 FAIL=0
 
 ok() { printf 'PASS: %s\n' "$1"; PASS=$((PASS + 1)); }
 bad() { printf 'FAIL: %s\n' "$1"; FAIL=$((FAIL + 1)); }
-
-rm -rf -- "$ROOT" "$OUTSIDE_REMOTE"
-mkdir -p "$ROOT"
-trap 'rm -rf -- "$OUTSIDE_REMOTE"' EXIT
 
 export PADO_LOG="$ROOT/mirror.log"
 : > "$PADO_LOG"
@@ -266,7 +276,7 @@ else
 fi
 
 # GitHub API behavior is simulated by a local gh stub. No network is used.
-mkdir -p "$ROOT/bin"
+mkdir -p "$ROOT/bin" || exit 1
 GH_STUB="$ROOT/bin/gh"
 cat > "$GH_STUB" <<'STUB'
 #!/bin/bash
@@ -303,26 +313,47 @@ case "$selector" in
   *) exit 1 ;;
 esac
 STUB
-chmod +x "$GH_STUB"
+chmod +x "$GH_STUB" || exit 1
+
+# A successful fake push exposes a missed refusal even if a real push would fail.
+REAL_GIT=$(command -v git) || exit 1
+cat > "$ROOT/bin/git" <<'STUB'
+#!/bin/bash
+for arg in "$@"; do
+  if [ "$arg" = "push" ]; then
+    : > "$PADO_PUSH_MARKER"
+    exit 0
+  fi
+done
+exec "$PADO_REAL_GIT" "$@"
+STUB
+chmod +x "$ROOT/bin/git" || exit 1
+
+github_refused() {
+  local marker="$ROOT/push-attempted-$1"
+  PADO_REAL_GIT="$REAL_GIT" \
+  PADO_PUSH_MARKER="$marker" \
+  PATH="$ROOT/bin:$PATH" \
+    bash "$MIRROR" "$2" origin >/dev/null
+  [ "$?" = 3 ] && [ ! -e "$marker" ]
+}
 
 GITHUB_SRC="$ROOT/github-src"
 init_committed_repo "$GITHUB_SRC"
 git -C "$GITHUB_SRC" remote add origin "https://github.com/example/public.git"
 
 # 14. Confirmed-public effective push URL is refused.
-PATH="$ROOT/bin:$PATH" bash "$MIRROR" "$GITHUB_SRC" origin >/dev/null
-rc=$?
-if [ "$rc" = 3 ]; then
+git -C "$GITHUB_SRC" config pado.approvedRemote "https://github.com/example/public.git"
+if github_refused 14 "$GITHUB_SRC"; then
   ok "confirmed-public GitHub destination refused"
 else
   bad "public GitHub destination was not refused"
 fi
 
 # 15. Private but unapproved URL is refused.
+git -C "$GITHUB_SRC" config --unset pado.approvedRemote
 git -C "$GITHUB_SRC" remote set-url origin "https://github.com/example/private.git"
-PATH="$ROOT/bin:$PATH" bash "$MIRROR" "$GITHUB_SRC" origin >/dev/null
-rc=$?
-if [ "$rc" = 3 ]; then
+if github_refused 15 "$GITHUB_SRC"; then
   ok "private but unapproved GitHub destination refused"
 else
   bad "unapproved private destination was accepted"
@@ -332,9 +363,7 @@ fi
 git -C "$GITHUB_SRC" remote set-url origin "https://github.com/example/private.git"
 git -C "$GITHUB_SRC" remote set-url --push origin "https://github.com/example/public.git"
 git -C "$GITHUB_SRC" config --add pado.approvedRemote "https://github.com/example/private.git"
-PATH="$ROOT/bin:$PATH" bash "$MIRROR" "$GITHUB_SRC" origin >/dev/null
-rc=$?
-if [ "$rc" = 3 ]; then
+if github_refused 16 "$GITHUB_SRC"; then
   ok "unsafe pushurl could not hide behind a private fetch URL"
 else
   bad "fetch URL was validated instead of pushurl"
@@ -345,9 +374,7 @@ CREDENTIAL="tok""en-proof-private"
 GITHUB_HOST="github.com"
 git -C "$GITHUB_SRC" remote set-url --delete --push origin "https://github.com/example/public.git" 2>/dev/null || true
 git -C "$GITHUB_SRC" remote set-url --push origin "https://user:$CREDENTIAL@$GITHUB_HOST/example/private.git"
-PATH="$ROOT/bin:$PATH" bash "$MIRROR" "$GITHUB_SRC" origin >/dev/null
-rc=$?
-if [ "$rc" = 3 ] && ! grep -qF "$CREDENTIAL" "$PADO_LOG"; then
+if github_refused 17 "$GITHUB_SRC" && ! grep -qF "$CREDENTIAL" "$PADO_LOG"; then
   ok "URL credentials were rejected and redacted"
 else
   bad "URL credential handling was unsafe"
@@ -375,34 +402,82 @@ else
   bad "snapshot continued after probe cleanup failure"
 fi
 
+REJECT_SRC="$ROOT/reject-src"
+REJECT_BARE="$ROOT/reject.git"
+FIRST_BARE="$ROOT/first.git"
+REJECT_LOG="$ROOT/reject.log"
+init_committed_repo "$REJECT_SRC"
+git init -q --bare "$REJECT_BARE"
+git init -q --bare "$FIRST_BARE"
+git -C "$REJECT_BARE" config receive.hideRefs refs/pado-wip/_probe/
+git -C "$REJECT_SRC" remote add origin "$REJECT_BARE"
+
+probe_rejected() {
+  : > "$REJECT_LOG"
+  PADO_LOG="$REJECT_LOG" PADO_TEST_APPROVED_REMOTE=1 \
+    "$1" "$MIRROR" "$REJECT_SRC" origin >/dev/null 2>"$ROOT/reject.err"
+  [ "$?" = 3 ] && ! grep -q 'unbound variable' "$ROOT/reject.err" \
+    && grep -q 'write probe failed' "$REJECT_LOG" \
+    && [ -z "$(snapshot_ref "$REJECT_BARE")" ] \
+    && [ -z "$(snapshot_ref "$FIRST_BARE")" ]
+}
+
+for shell in bash /bin/bash; do
+  command -v "$shell" >/dev/null || continue
+  if probe_rejected "$shell"; then
+    ok "first probe rejection stopped safely ($shell)"
+  else
+    bad "first probe rejection mishandled ($shell)"
+  fi
+done
+
+git -C "$REJECT_SRC" remote set-url --add --push origin "$FIRST_BARE"
+git -C "$REJECT_SRC" remote set-url --add --push origin "$REJECT_BARE"
+if probe_rejected bash && [ "$(probe_ref_count "$FIRST_BARE")" = 0 ] \
+    && ! grep -q 'probe cleanup failed' "$REJECT_LOG"; then
+  ok "second probe rejection removed the first probe"
+else
+  bad "second probe rejection mishandled"
+fi
+
+cp "$CLEANUP_BARE/hooks/update" "$FIRST_BARE/hooks/update" || exit 1
+if probe_rejected bash && [ "$(probe_ref_count "$FIRST_BARE")" = 1 ] \
+    && grep -q 'probe cleanup failed' "$REJECT_LOG"; then
+  ok "second probe rejection logged failed cleanup"
+else
+  bad "second probe rejection missed failed cleanup"
+fi
+
+# Return one valid destination before failing the lookup.
+LOOKUP_BIN="$ROOT/lookup-bin"
+mkdir "$LOOKUP_BIN" || exit 1
+cat > "$LOOKUP_BIN/git" <<'STUB'
+#!/bin/bash
+if [ "$3" = remote ] && [ "$4" = get-url ]; then
+  printf '%s\n' "$PADO_FIRST_URL"
+  exit 9
+fi
+exec "$PADO_PUSH_STUB" "$@"
+STUB
+chmod +x "$LOOKUP_BIN/git" || exit 1
+PADO_REAL_GIT="$REAL_GIT" PADO_PUSH_STUB="$ROOT/bin/git" \
+PADO_PUSH_MARKER="$ROOT/lookup-push" PADO_FIRST_URL="$FIRST_BARE" \
+PADO_LOG="$ROOT/lookup.log" PADO_TEST_APPROVED_REMOTE=1 PATH="$LOOKUP_BIN:$PATH" \
+  bash "$MIRROR" "$REJECT_SRC" origin >/dev/null
+if [ "$?" = 1 ] && [ ! -e "$ROOT/lookup-push" ] \
+    && grep -q 'ERROR:' "$ROOT/lookup.log"; then
+  ok "partial push URL lookup failed before any push"
+else
+  bad "partial push URL lookup mishandled"
+fi
+
 # 19. GH_HOST cannot redirect the safety lookup away from github.com.
 HOST_SRC="$ROOT/host-src"
 init_committed_repo "$HOST_SRC"
 HOST_URL="https://github.com/example/host-confusion.git"
 git -C "$HOST_SRC" remote add origin "$HOST_URL"
 git -C "$HOST_SRC" config --add pado.approvedRemote "$HOST_URL"
-HOST_BIN="$ROOT/host-bin"
-HOST_PUSH_MARKER="$ROOT/host-push-attempted"
-REAL_GIT=$(command -v git)
-mkdir -p "$HOST_BIN"
-cat > "$HOST_BIN/git" <<'STUB'
-#!/bin/bash
-for arg in "$@"; do
-  if [ "$arg" = "push" ]; then
-    : > "$PADO_PUSH_MARKER"
-    exit 0
-  fi
-done
-exec "$PADO_REAL_GIT" "$@"
-STUB
-chmod +x "$HOST_BIN/git"
-GH_HOST="enterprise.invalid" \
-PADO_REAL_GIT="$REAL_GIT" \
-PADO_PUSH_MARKER="$HOST_PUSH_MARKER" \
-PATH="$HOST_BIN:$ROOT/bin:$PATH" \
-  bash "$MIRROR" "$HOST_SRC" origin >/dev/null
-rc=$?
-if [ "$rc" = 3 ] && [ ! -e "$HOST_PUSH_MARKER" ]; then
+if GH_HOST="enterprise.invalid" github_refused 19 "$HOST_SRC"; then
   ok "GitHub safety lookup stayed pinned to github.com"
 else
   bad "GH_HOST redirected or bypassed the GitHub safety lookup"

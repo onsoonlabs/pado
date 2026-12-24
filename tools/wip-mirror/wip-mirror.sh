@@ -34,10 +34,14 @@ REPO=$(git -C "$REPO_INPUT" rev-parse --show-toplevel 2>/dev/null) || {
 
 # A remote may have multiple push URLs, and Git writes to every configured
 # pushurl. Validate the effective push destinations, never only the fetch URL.
+push_urls_output=$(git -C "$REPO" remote get-url --push --all "$REMOTE" 2>/dev/null) || {
+  log "ERROR: push URL lookup failed"
+  exit 1
+}
 PUSH_URLS=()
 while IFS= read -r url; do
   [ -n "$url" ] && PUSH_URLS+=("$url")
-done < <(git -C "$REPO" remote get-url --push --all "$REMOTE" 2>/dev/null)
+done <<< "$push_urls_output"
 
 [ "${#PUSH_URLS[@]}" -gt 0 ] || {
   log "ERROR: remote '$REMOTE' not found or has no push URL"
@@ -279,9 +283,12 @@ push_exact_force() {
 PROBED_URLS=()
 for push_url in "${PUSH_URLS[@]}"; do
   if ! push_exact "$push_url" "$PROBE_COMMIT:$PROBE"; then
-    for cleanup_url in "${PROBED_URLS[@]}"; do
-      push_exact "$cleanup_url" ":$PROBE" >/dev/null 2>&1 || true
-    done
+    # Bash 3.2 treats an empty array as unset under nounset.
+    if [ "${#PROBED_URLS[@]}" -gt 0 ]; then
+      for cleanup_url in "${PROBED_URLS[@]}"; do
+        push_exact "$cleanup_url" ":$PROBE" >/dev/null 2>&1 || log "ERROR: probe cleanup failed"
+      done
+    fi
     stop "custom-ref write probe failed; no snapshot push"
   fi
   PROBED_URLS+=("$push_url")

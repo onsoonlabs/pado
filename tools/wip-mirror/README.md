@@ -91,9 +91,13 @@ extended attributes, ACLs, or ignored files.
 ./proof.sh
 ```
 
-The proof creates only synthetic repositories and values under the ignored
-`run/` directory. It never calls GitHub or uses a real credential, remote, host
-inventory, or development repository. Its checks cover:
+Each invocation creates a temporary directory with a copy of `wip-mirror.sh`,
+a `run/` directory for synthetic fixtures, and a sibling `run-outside.git` to
+test the boundary. The proof uses its own `HOME` and `TMPDIR`, ignores global
+and system Git settings, and removes the temporary directory on exit.
+
+Git transport is restricted to local files. The GitHub refusal checks stub
+both `gh` and `git push` and fail on any push attempt. The checks cover:
 
 - unknown/public/unapproved destinations and mismatched push URLs;
 - a test bypass restricted to the local harness;
