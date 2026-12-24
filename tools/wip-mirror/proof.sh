@@ -53,6 +53,16 @@ file_mode() {
   fi
 }
 
+manifest() (
+  cd "$1" || exit 1
+  set -o pipefail
+  if command -v shasum >/dev/null 2>&1; then
+    find . -type f -exec shasum -a 256 {} + | LC_ALL=C sort
+  else
+    find . -type f -exec sha256sum {} + | LC_ALL=C sort
+  fi
+)
+
 capture() {
   repo="$1"
   output="$2"
@@ -136,8 +146,11 @@ else
 fi
 
 # 3. Successful mirror under the exact local harness boundary.
+new_oid=$(git -C "$SRC" hash-object untracked.txt) || exit 1
+manifest "$SRC/.git" > "$WORK/git-before" || exit 1
 PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$SRC" origin >/dev/null
 rc=$?
+manifest "$SRC/.git" > "$WORK/git-after" || exit 1
 WIP_REF=$(snapshot_ref "$BARE")
 if [ "$rc" = 0 ] && [ -n "$WIP_REF" ]; then
   ok "approved harness destination mirrored"
@@ -145,6 +158,15 @@ else
   bad "approved harness mirror failed"
 fi
 MIRROR_SHA=$(git -C "$BARE" rev-parse "$WIP_REF" 2>/dev/null)
+if cmp -s "$WORK/git-before" "$WORK/git-after" \
+    && ! git -C "$SRC" cat-file -e "$new_oid" 2>/dev/null \
+    && ! git -C "$SRC" cat-file -e "$MIRROR_SHA" 2>/dev/null \
+    && [ "$(git -C "$BARE" rev-parse "$MIRROR_SHA:untracked.txt")" = "$new_oid" ] \
+    && git -C "$BARE" fsck --full >/dev/null 2>&1; then
+  ok "source Git files unchanged and remote snapshot self-contained"
+else
+  bad "snapshot objects leaked or remote snapshot incomplete"
+fi
 
 # 4. Probe is unique per invocation and removed before snapshot upload.
 if [ "$(probe_ref_count "$BARE")" = 0 ]; then
@@ -195,8 +217,17 @@ WEIRD_FILE="$SRC/odd-$SECRET_VALUE
 name-파일.py"
 printf 'token = "%s"\n' "$SECRET_VALUE" > "$WEIRD_FILE"
 capture "$SRC" "$ROOT/before-secret.txt"
+secret_oid=$(git -C "$SRC" hash-object -- "$WEIRD_FILE") || exit 1
+manifest "$SRC/.git" > "$WORK/git-before" || exit 1
 PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$SRC" origin >/dev/null
 rc=$?
+manifest "$SRC/.git" > "$WORK/git-after" || exit 1
+if [ "$rc" = 4 ] && ! git -C "$SRC" cat-file -e "$secret_oid" 2>/dev/null \
+    && cmp -s "$WORK/git-before" "$WORK/git-after"; then
+  ok "blocked untracked blob absent and source Git files unchanged"
+else
+  bad "blocked snapshot left objects or changed Git files"
+fi
 after_secret_sha=$(git -C "$BARE" rev-parse "$WIP_REF")
 capture "$SRC" "$ROOT/after-secret.txt"
 if [ "$rc" = 4 ] && [ "$after_secret_sha" = "$MIRROR_SHA" ]; then
@@ -457,6 +488,85 @@ if linked_sha=$(PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$LINKED" origin) \
 else
   bad "linked worktree index was ignored"
 fi
+
+# Read through both forms of objects/info/alternates.
+SHARED="$ROOT/shared : \"source\""
+git clone -q --shared "$SRC" "$SHARED" || exit 1
+git -C "$SHARED" remote set-url origin "$BARE" || exit 1
+git -C "$SHARED" config core.splitIndex true || exit 1
+git -C "$SHARED" update-index --split-index || exit 1
+touch -t 200101010101 "$SHARED"/.git/sharedindex.* || exit 1
+shared_mtime=$(file_mtime "$SHARED"/.git/sharedindex.*) || exit 1
+printf '#!/bin/sh\necho ran >> .git/monitor-log\nexit 1\n' > "$WORK/monitor"
+chmod +x "$WORK/monitor" || exit 1
+git -C "$SHARED" config core.fsmonitor "$WORK/monitor" || exit 1
+for kind in absolute relative; do
+  if [ "$kind" = relative ]; then
+    printf '%s\n' '../../../src/.git/objects' > "$SHARED/.git/objects/info/alternates"
+  fi
+  printf '%s\n' "$kind" > "$SHARED/new"
+  manifest "$SHARED/.git" > "$WORK/git-before" || exit 1
+  if shared_sha=$(PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$SHARED") \
+      && [ "$(git -C "$BARE" show "$shared_sha:stable.txt")" = stable ] \
+      && [ "$(git -C "$BARE" show "$shared_sha:new")" = "$kind" ] \
+      && [ "$(file_mtime "$SHARED"/.git/sharedindex.*)" = "$shared_mtime" ] \
+      && manifest "$SHARED/.git" > "$WORK/git-after" \
+      && cmp -s "$WORK/git-before" "$WORK/git-after"; then
+    ok "shared clone with $kind alternate and unusual path mirrored unchanged"
+  else
+    bad "shared clone with $kind alternate failed or changed"
+  fi
+done
+
+check_location() {
+  local label=$1 log_path=$2 temp=$3 watched=$4 rc mode
+  mode=$(file_mode "$watched") || exit 1
+  manifest "$GUARD" > "$WORK/location-before" || exit 1
+  PADO_LOG="$log_path" TMPDIR="$temp" PADO_TEST_APPROVED_REMOTE=1 \
+    bash "$MIRROR" "$GUARD_TREE" >/dev/null 2>"$WORK/location-err"
+  rc=$?
+  manifest "$GUARD" > "$WORK/location-after" || exit 1
+  if [ "$rc" = 1 ] && [ ! -s "$WORK/location-err" ] \
+      && cmp -s "$WORK/location-before" "$WORK/location-after" \
+      && [ "$(file_mode "$watched")" = "$mode" ] \
+      && refs=$(git -C "$GUARD_BARE" for-each-ref) && [ -z "$refs" ]; then
+    ok "$label refused without source changes or remote writes"
+  else
+    bad "$label not safely refused (exit $rc)"
+  fi
+}
+
+for location in tracked index hardlink symlink symlink-parent linked-git common-git temp default-temp; do
+  GUARD=$(mktemp -d "$ROOT/guard.XXXXXX") || exit 1
+  GUARD_TREE="$GUARD/main"
+  GUARD_BARE="$GUARD.git"
+  init_committed_repo "$GUARD_TREE"
+  git init -q --bare "$GUARD_BARE" || exit 1
+  git -C "$GUARD_TREE" remote add origin "$GUARD_BARE" || exit 1
+  watched="$GUARD_TREE/tracked.txt"
+  temp=$TMPDIR
+  case "$location" in
+    tracked) log_path=$watched ;;
+    index) watched="$GUARD_TREE/.git/index"; log_path=$watched ;;
+    hardlink) log_path="$GUARD-link"; ln "$watched" "$log_path" || exit 1 ;;
+    symlink) log_path="$GUARD-link"; ln -s "$watched" "$log_path" || exit 1 ;;
+    symlink-parent)
+      ln -s "$GUARD_TREE" "$GUARD-link" || exit 1
+      log_path="$GUARD-link/new.log" ;;
+    linked-git|common-git)
+      git -C "$GUARD_TREE" worktree add -q --detach "$GUARD/linked" || exit 1
+      GUARD_TREE="$GUARD/linked"
+      watched="$GUARD/main/.git/config"
+      if [ "$location" = linked-git ]; then
+        watched="$(git -C "$GUARD_TREE" rev-parse --absolute-git-dir)/HEAD"
+      fi
+      log_path=$watched ;;
+    temp) temp=$GUARD_TREE; log_path=$PADO_LOG ;;
+    default-temp) temp=$GUARD_TREE; log_path="" ;;
+  esac
+  chmod 644 "$watched" || exit 1
+  check_location "$location" "$log_path" "$temp" "$watched"
+done
 
 # GitHub API behavior is simulated by a local gh stub. No network is used.
 mkdir -p "$ROOT/bin" || exit 1
@@ -1149,8 +1259,9 @@ else
   bad "inherited Git paths changed mirror behavior"
 fi
 
-PADO_TEST_APPROVED_REMOTE=1 bash "$MIRROR" "$ROOT/no-such-repository" origin >/dev/null 2>&1
-if [ "$?" = 1 ]; then
+PADO_LOG="$TARGET/missing.log" PADO_TEST_APPROVED_REMOTE=1 \
+  bash "$MIRROR" "$ROOT/no-such-repository" origin >/dev/null 2>&1
+if [ "$?" = 1 ] && [ ! -e "$TARGET/missing.log" ]; then
   ok "missing repository keeps exit code 1"
 else
   bad "missing repository exit code changed"
@@ -1161,6 +1272,12 @@ if [ "$(file_mode "$PADO_LOG")" = 600 ]; then
   ok "log permissions are owner-only"
 else
   bad "log permissions are not owner-only"
+fi
+
+if leftovers=$(find "$TMPDIR" -name 'pado-wip.*') && [ -z "$leftovers" ]; then
+  ok "successful, blocked and failed runs removed temporary work directories"
+else
+  bad "temporary mirror data remained"
 fi
 
 printf '\nRESULT: PASS=%s FAIL=%s\n' "$PASS" "$FAIL"

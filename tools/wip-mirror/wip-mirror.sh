@@ -9,22 +9,11 @@ set -u
 umask 077
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 1
-REPO_INPUT="${1:?repo path}"
+[ -n "${1:-}" ] || exit 1
+REPO_INPUT=$1
 REMOTE="${2:-origin}"
 
-if [ -n "${PADO_LOG:-}" ]; then
-  LOG="$PADO_LOG"
-  if [ -L "$LOG" ]; then
-    printf '%s\n' "pado-wip: refusing symlink log path" >&2
-    exit 1
-  fi
-  : >> "$LOG" || exit 1
-  chmod 600 "$LOG" || exit 1
-else
-  LOG=$(mktemp "${TMPDIR:-/tmp}/pado-wip-mirror.XXXXXX") || exit 1
-fi
-
-log() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" >> "$LOG"; }
+log() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" 2>/dev/null >> "$LOG"; }
 stop() { log "PRECONDITION FAIL-CLOSED: $1"; exit 3; }
 
 # Clear repository overrides before Git runs. Keep transport and auth settings.
@@ -33,20 +22,62 @@ unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_INDEX_FILE
   GIT_GRAFT_FILE GIT_SHALLOW_FILE GIT_REPLACE_REF_BASE GIT_NO_REPLACE_OBJECTS \
   GIT_PREFIX GIT_CONFIG GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM
 
-# Injected settings can also redirect the repository. File-based settings are
-# the repository's own business, and a missing path is reported below.
+# Ignore injected layout overrides during discovery, then log the refusal.
 layout=$(git -C "$REPO_INPUT" config --show-scope --name-only --get-regexp \
   '^core\.(worktree|bare)$' 2>/dev/null)
-while IFS= read -r setting; do
-  case "$setting" in
-    command[[:space:]]*) stop "injected Git settings override the repository layout" ;;
-  esac
-done <<< "$layout"
+case $'\n'"$layout" in
+  *$'\n'command[[:space:]]*) unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS ;;
+  *) layout="" ;;
+esac
 
-REPO=$(git -C "$REPO_INPUT" rev-parse --show-toplevel 2>/dev/null) || {
-  log "ERROR: repository not found"
-  exit 1
+# Discover the real layout before opening a log or using temporary files.
+IFS=$'\n' read -r -d '' REPO SOURCE_GIT COMMON_GIT extra < <(
+  git -C "$REPO_INPUT" rev-parse --path-format=absolute --show-toplevel \
+    --absolute-git-dir --git-common-dir 2>/dev/null && printf '\0'
+) || exit 1
+[ -z "$extra" ] && [ -d "$REPO" ] && [ -d "$SOURCE_GIT" ] && [ -d "$COMMON_GIT" ] || exit 1
+
+canonical_directory() {
+  (CDPATH= cd -P -- "$1" 2>/dev/null && pwd -P)
 }
+
+# Compare directory identities to cover aliases and case-insensitive volumes.
+outside_source() {
+  local dir path
+  path=$(canonical_directory "$1") && [ "$path" -ef "$1" ] || return 1
+  dir=$path
+  while :; do
+    if [ "$dir" -ef "$REPO" ] || [ "$dir" -ef "$SOURCE_GIT" ] || [ "$dir" -ef "$COMMON_GIT" ]; then
+      return 1
+    fi
+    [ "$dir" != / ] || break
+    dir=${dir%/*}
+    dir=${dir:-/}
+  done
+  printf '%s\n' "$path"
+}
+
+TMPDIR=$(outside_source "${TMPDIR:-/tmp}") || exit 1
+export TMPDIR
+if [ -n "${PADO_LOG:-}" ]; then
+  case "$PADO_LOG" in
+    */*) parent=${PADO_LOG%/*}/. ;;
+    *) parent=. ;;
+  esac
+  log_dir=$(outside_source "$parent") || exit 1
+  LOG="$log_dir/${PADO_LOG##*/}"
+  [ ! -L "$LOG" ] || exit 1
+  if [ -e "$LOG" ]; then
+    [ -f "$LOG" ] || exit 1
+    links=$(stat -f %l "$LOG" 2>/dev/null) || links=$(stat -c %h "$LOG" 2>/dev/null) || exit 1
+    [ "$links" = 1 ] || exit 1
+  fi
+  : 2>/dev/null >> "$LOG" || exit 1
+  chmod 600 "$LOG" 2>/dev/null || exit 1
+else
+  LOG=$(mktemp "$TMPDIR/pado-wip-mirror.XXXXXX" 2>/dev/null) || exit 1
+fi
+[ -z "$layout" ] || stop "injected Git settings override the repository layout"
 
 # A remote may have multiple push URLs, and Git writes to every configured
 # pushurl. Validate the effective push destinations, never only the fetch URL.
@@ -60,7 +91,7 @@ while IFS= read -r url; do
 done <<< "$push_urls_output"
 
 [ "${#PUSH_URLS[@]}" -gt 0 ] || {
-  log "ERROR: remote '$REMOTE' not found or has no push URL"
+  log "ERROR: remote not found or has no push URL"
   exit 1
 }
 
@@ -96,11 +127,6 @@ github_owner_repo() {
   esac
   [ -n "${candidate%%/*}" ] && [ -n "${candidate#*/}" ] || return 1
   printf '%s\n' "$candidate"
-}
-
-canonical_directory() {
-  [ -d "$1" ] || return 1
-  (CDPATH= cd -- "$1" 2>/dev/null && pwd -P)
 }
 
 is_harness_remote() {
@@ -166,15 +192,27 @@ done
 
 # All later candidate and object lists are materialized so producer failures
 # cannot look like an empty, successful scan through process substitution.
-TMP_WORK=$(mktemp -d "${TMPDIR:-/tmp}/pado-wip.XXXXXX") || exit 1
+TMP_WORK=$(mktemp -d "$TMPDIR/pado-wip.XXXXXX" 2>/dev/null) || exit 1
 TMP_INDEX="$TMP_WORK/index"
 FILTER_PATHS="$TMP_WORK/filter-paths"
 TREE_ENTRIES="$TMP_WORK/tree-entries"
 trap 'rm -rf -- "$TMP_WORK"' EXIT
 
+# A file avoids the path separator in GIT_ALTERNATE_OBJECT_DIRECTORIES.
+mkdir -p "$TMP_WORK/objects/info" 2>/dev/null || exit 1
+printf '%s\n' "$COMMON_GIT/objects" 2>/dev/null > "$TMP_WORK/objects/info/alternates" || exit 1
+
+# Keep shared indexes, filesystem monitors and hooks out of snapshot I/O.
+SOURCE_CONFIG="'core.splitIndex=false' 'core.fsmonitor=false' 'core.hooksPath=/dev/null'"
+source_git() {
+  GIT_CONFIG_PARAMETERS="${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }$SOURCE_CONFIG" \
+  GIT_OPTIONAL_LOCKS=0 GIT_OBJECT_DIRECTORY="$TMP_WORK/objects" \
+    git -C "$REPO" "$@" 2>/dev/null
+}
+
 read_source_head() {
-  current_head=$(git -C "$REPO" rev-parse --verify HEAD 2>/dev/null) || current_head="unborn"
-  current_branch=$(git -C "$REPO" symbolic-ref --quiet --short HEAD 2>/dev/null) || current_branch=""
+  current_head=$(source_git rev-parse --verify HEAD) || current_head="unborn"
+  current_branch=$(source_git symbolic-ref --quiet --short HEAD) || current_branch=""
 }
 
 HOST=$(hostname -s 2>/dev/null || printf 'host')
@@ -197,7 +235,7 @@ git check-ref-format "$WIP_REF" >/dev/null 2>&1 \
 
 OUTBOUND_REPO="$TMP_WORK/outbound.git"
 OUTBOUND_PACK="$TMP_WORK/outbound.pack"
-git init -q --bare --template= "$OUTBOUND_REPO" || exit 1
+git init -q --bare --template= "$OUTBOUND_REPO" 2>/dev/null || exit 1
 
 # Compare complete output, including trailing newlines, before contacting Git remotes.
 check_resolution() {
@@ -232,11 +270,24 @@ for push_url in "${PUSH_URLS[@]}"; do
 done
 
 snapshot_git() {
-  GIT_INDEX_FILE="$TMP_INDEX" git -C "$REPO" "$@"
+  GIT_INDEX_FILE="$TMP_INDEX" source_git "$@"
+}
+
+read_source_index() {
+  local copy="$TMP_WORK/source.git"
+  # Even read-only ls-files refreshes the shared index's mtime.
+  set -- "$SOURCE_GIT"/sharedindex.*
+  if [ -f "$1" ]; then
+    mkdir "$copy" && cp "$SOURCE_GIT/HEAD" "$@" "$copy/" || return 1
+    GIT_DIR="$copy" GIT_COMMON_DIR="$COMMON_GIT" GIT_WORK_TREE="$REPO" \
+      GIT_INDEX_FILE="$SOURCE_GIT/index" source_git ls-files -s -z
+  else
+    source_git ls-files -s -z
+  fi
 }
 
 # Keep all index stages but drop flags that hide worktree edits.
-if ! git -C "$REPO" ls-files -s -z > "$TMP_WORK/index-entries" 2>/dev/null; then
+if ! read_source_index > "$TMP_WORK/index-entries" 2>/dev/null; then
   log "ERROR: could not enumerate source index"
   exit 1
 fi
@@ -294,7 +345,7 @@ BLOCKED_REASON=""
 SECRET_PATTERN="(^|[^A-Za-z0-9_])(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{10,}|xox[baprs]-)|PRIVATE"" KEY|(api[_-]?key|secret|token|password)[[:space:]]*[:=][[:space:]]*['\"]?[^[:space:]'\"]{12,}"
 LFS_POINTER_HEADER="version https://git-lfs.github.com/spec/v1"
 BLOB_FILE="$TMP_WORK/blob"
-if ! git -C "$REPO" ls-tree -r -z "$TREE" > "$TREE_ENTRIES"; then
+if ! snapshot_git ls-tree -r -z "$TREE" > "$TREE_ENTRIES"; then
   log "ERROR: could not enumerate snapshot tree"
   exit 1
 fi
@@ -313,7 +364,7 @@ while IFS= read -r -d '' entry; do
       ;;
   esac
 
-  git -C "$REPO" cat-file blob "$object_id" > "$BLOB_FILE" || exit 1
+  snapshot_git cat-file blob "$object_id" > "$BLOB_FILE" || exit 1
 
   LC_ALL=C grep -a -qE "$SECRET_PATTERN" "$BLOB_FILE"
   grep_rc=$?
@@ -348,11 +399,11 @@ synthetic_commit() {
   GIT_AUTHOR_EMAIL="pado-wip@invalid" \
   GIT_COMMITTER_NAME="Pado WIP Mirror" \
   GIT_COMMITTER_EMAIL="pado-wip@invalid" \
-    git -C "$REPO" commit-tree "$commit_tree" -m "$commit_message"
+    snapshot_git commit-tree "$commit_tree" -m "$commit_message"
 }
 
 # Probe with a harmless root commit. Never upload local HEAD or its history.
-EMPTY_TREE=$(git -C "$REPO" mktree </dev/null) || exit 1
+EMPTY_TREE=$(snapshot_git mktree </dev/null) || exit 1
 PROBE_COMMIT=$(synthetic_commit "$EMPTY_TREE" "pado-wip write probe") || exit 1
 PROBE="refs/pado-wip/_probe/$HOST/$$-$(date +%s)-${RANDOM:-0}"
 
@@ -362,11 +413,11 @@ SNAPSHOT_COMMIT=$(synthetic_commit "$TREE" "pado-wip snapshot") || exit 1
 # outbound writes use the exact URLs already validated above, with local hooks
 # disabled, so repository config cannot change the destination or upload LFS.
 if ! printf '%s\n%s\n' "$PROBE_COMMIT" "$SNAPSHOT_COMMIT" \
-    | git -C "$REPO" pack-objects --stdout --revs > "$OUTBOUND_PACK"; then
+    | snapshot_git pack-objects --stdout --revs > "$OUTBOUND_PACK"; then
   log "ERROR: could not isolate outbound snapshot objects"
   exit 1
 fi
-git -C "$OUTBOUND_REPO" index-pack --stdin < "$OUTBOUND_PACK" >/dev/null || exit 1
+git -C "$OUTBOUND_REPO" index-pack --stdin < "$OUTBOUND_PACK" >/dev/null 2>&1 || exit 1
 # A pattern refspec maps this sole ref literally. An explicit destination
 # can resolve to refs/heads/<full-ref> when the target is absent.
 git -C "$OUTBOUND_REPO" update-ref "$WIP_REF" "$SNAPSHOT_COMMIT" 2>/dev/null || {

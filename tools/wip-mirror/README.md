@@ -37,9 +37,13 @@ The script stops before sending a snapshot unless all of these checks pass:
 The pattern-based secret gate is a secondary defense and cannot recognize every
 secret. Explicit destination approval remains required. Logs omit destination
 URLs, filenames, and secret values and are written with owner-only permissions.
-Outbound Git objects are copied into an isolated temporary repository, and
-repository pre-push hooks are skipped. Every write uses the exact URL that was
-validated rather than resolving the remote name again.
+
+The mirror builds and scans the snapshot in a temporary object directory.
+It reads existing objects through Git alternates. In a partial clone, Git
+may fetch missing objects into the temporary directory. The mirror sends a
+self-contained pack to a separate temporary repository for pushing, skips
+pre-push hooks, and uses the validated URLs. It removes both temporary
+stores on exit, including when the secret gate blocks a snapshot.
 
 The successful snapshot is stored at:
 
@@ -75,6 +79,12 @@ Then run:
 ```sh
 ./wip-mirror.sh <repo-path> [remote-name]
 ```
+
+Keep `TMPDIR` and the parent of `PADO_LOG` outside the source worktree, its
+Git directory, and the common Git directory. Both directories must exist.
+An existing log must be a regular file with one hard link and cannot be a
+symlink. Logs use mode `600`. Without `PADO_LOG`, the mirror creates a log
+in `TMPDIR` (default `/tmp`).
 
 Exit codes are `0` for mirrored, `3` for a failed safety precondition, `4` for
 the secret gate, and `1` for another error.
