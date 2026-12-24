@@ -60,8 +60,11 @@ After independently confirming that each URL is an acceptable private GitHub
 destination, approve each exact URL in the source repository:
 
 ```sh
-git config --add pado.approvedRemote '<exact-push-url>'
+git config --local --add pado.approvedRemote '<exact-push-url>'
 ```
+
+Only approvals in the source repository's local configuration count.
+The mirror stops before any push if Git rewrites an approved URL again for push or fetch in the temporary repository.
 
 Then run:
 
